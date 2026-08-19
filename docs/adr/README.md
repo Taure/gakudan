@@ -48,3 +48,4 @@ with a new one.
 | [0026](0026-mcp-protocol-2026-07-28.md) | MCP client: protocol revision 2026-07-28 (stateless core) |
 | [0027](0027-authenticated-snapshots.md) | Authenticated run snapshots |
 | [0028](0028-claude-5-models.md) | Claude 5 models in the Anthropic backend |
+| [0029](0029-per-run-agent-options.md) | Per-run agent options, and total config redaction |
