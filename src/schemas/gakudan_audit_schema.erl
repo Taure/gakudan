@@ -5,7 +5,7 @@
 
 -include_lib("kura/include/kura.hrl").
 
--export([table/0, fields/0]).
+-export([table/0, fields/0, indexes/0]).
 
 table() -> ~"gakudan_audit".
 
@@ -24,5 +24,11 @@ fields() ->
         %% always populates them, so new rows are never null.
         #kura_field{name = prev_hash, type = string, nullable = true},
         #kura_field{name = row_hash, type = string, nullable = true},
-        #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
+        #kura_field{name = inserted_at, type = utc_datetime, nullable = false},
+        %% Per-run write order, assigned under the chain lock. Null on rows
+        %% written before the chain was keyed.
+        #kura_field{name = seq, type = integer, nullable = true}
     ].
+
+indexes() ->
+    [{[run_id, seq], #{unique => true}}].
