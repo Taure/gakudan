@@ -42,4 +42,4 @@ with a new one.
 | [0021](0021-fork-from-checkpoint.md) | Fork from checkpoint |
 | [0022](0022-loop-and-auto-routers.md) | Loop and auto (LLM-select) routers |
 | [0023](0023-run-leasing.md) | Run leasing for horizontal scale-out |
-| [0025](0025-mcp-protocol-2026-07-28.md) | MCP client: protocol revision 2026-07-28 (stateless core) |
+| [0026](0026-mcp-protocol-2026-07-28.md) | MCP client: protocol revision 2026-07-28 (stateless core) |
