@@ -7,7 +7,8 @@
     valid_structured_output_is_exposed/1,
     invalid_structured_output_records_failure/1,
     structured_output_from_json_text/1,
-    fanout_keeps_every_reviewers_finding/1
+    fanout_keeps_every_reviewers_finding/1,
+    tools_run_before_structured_output/1
 ]).
 
 all() ->
@@ -15,7 +16,8 @@ all() ->
         valid_structured_output_is_exposed,
         invalid_structured_output_records_failure,
         structured_output_from_json_text,
-        fanout_keeps_every_reviewers_finding
+        fanout_keeps_every_reviewers_finding,
+        tools_run_before_structured_output
     ].
 
 init_per_suite(Config) ->
@@ -94,6 +96,27 @@ fanout_keeps_every_reviewers_finding(_Config) ->
     ?assertEqual([reviewer_a, reviewer_b], lists:sort(maps:keys(Findings))),
     ?assertNotEqual(maps:get(reviewer_a, Findings), maps:get(reviewer_b, Findings)),
 
+    ok = gakudan:stop(RunId),
+    gen_server:stop(Script).
+
+tools_run_before_structured_output(_Config) ->
+    {ok, Script} = gakudan_llm_stub_script:start_link([
+        {multi, [
+            #{type => thinking, thinking => ~"", signature => ~"sig"},
+            #{type => tool_use, id => ~"tu_1", name => ~"echo_tool", input => #{~"msg" => ~"x"}}
+        ]},
+        {text, ~"{\"score\":7,\"summary\":\"after the tool\"}"}
+    ]),
+    {ok, _Sup, RunId} = gakudan:start_run(#{
+        agents => [agent_structured_tool_mod],
+        router => {gakudan_router_round_robin, #{}},
+        llm => {gakudan_llm_stub, #{script_owner => Script}},
+        max_turns => 2
+    }),
+    ok = gakudan:send(RunId, ~"review"),
+    {ok, _Entries} = gakudan:await(RunId, 5000),
+    {ok, Findings} = gakudan:structured_outputs(RunId),
+    ?assertEqual(#{agent_st => #{~"score" => 7, ~"summary" => ~"after the tool"}}, Findings),
     ok = gakudan:stop(RunId),
     gen_server:stop(Script).
 

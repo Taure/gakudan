@@ -30,7 +30,14 @@
     apply_event_records_stop_reason_and_usage/1,
     e2e_text_only_stream/1,
     e2e_stream_split_across_chunks/1,
-    e2e_tool_use_stream/1
+    e2e_tool_use_stream/1,
+    family_follows_model_id/1,
+    claude5_body_uses_output_config/1,
+    claude5_body_drops_temperature/1,
+    claude5_refuses_forced_tool_choice/1,
+    thinking_blocks_parse_and_replay/1,
+    stream_accumulates_thinking/1,
+    stream_keeps_unknown_blocks/1
 ]).
 
 all() ->
@@ -61,7 +68,14 @@ all() ->
         apply_event_records_stop_reason_and_usage,
         e2e_text_only_stream,
         e2e_stream_split_across_chunks,
-        e2e_tool_use_stream
+        e2e_tool_use_stream,
+        family_follows_model_id,
+        claude5_body_uses_output_config,
+        claude5_body_drops_temperature,
+        claude5_refuses_forced_tool_choice,
+        thinking_blocks_parse_and_replay,
+        stream_accumulates_thinking,
+        stream_keeps_unknown_blocks
     ].
 
 empty_system_passes_through(_Config) ->
@@ -585,3 +599,172 @@ encode_sse(Events) ->
          || {Name, Json} <- Events
         ]
     ).
+
+family_follows_model_id(_Config) ->
+    Claude5 = [
+        ~"claude-sonnet-5-5",
+        ~"claude-opus-5",
+        ~"claude-fable-5-2",
+        ~"claude-haiku-5-5",
+        ~"us.anthropic.claude-opus-5-5",
+        ~"claude-sonnet-5-5@20261101"
+    ],
+    Legacy = [
+        ~"claude-sonnet-4-6",
+        ~"claude-opus-4-8",
+        ~"claude-sonnet-4-5@20250929",
+        ~"claude-3-5-sonnet-20241022",
+        ~"claude-haiku-4-5-20251001",
+        ~"stub",
+        ~"gpt-5"
+    ],
+    [?assertEqual(claude5, gakudan_llm_anthropic:family(M, #{}), M) || M <- Claude5],
+    [?assertEqual(legacy, gakudan_llm_anthropic:family(M, #{}), M) || M <- Legacy],
+    ?assertEqual(claude5, gakudan_llm_anthropic:family(~"house-model", #{family => claude5})),
+    ?assertEqual(legacy, gakudan_llm_anthropic:family(~"claude-sonnet-5-5", #{family => legacy})).
+
+claude5_body_uses_output_config(_Config) ->
+    Schema = #{type => ~"object", properties => #{n => #{type => ~"integer"}}},
+    Tool = #{name => ~"echo", description => ~"Echo.", input_schema => #{}},
+    Req = (claude5_req())#{tools => [Tool], response_format => Schema},
+    {ok, Body} = gakudan_llm_anthropic:request_body(Req, #{}),
+    ?assertEqual(
+        #{format => #{type => ~"json_schema", schema => Schema}}, maps:get(output_config, Body)
+    ),
+    ?assertEqual([~"echo"], [maps:get(name, T) || T <- maps:get(tools, Body)]),
+    ?assertNot(maps:is_key(tool_choice, Body)),
+    Legacy = gakudan_llm_anthropic:build_body(Req#{model => ~"claude-sonnet-4-6"}, #{}),
+    ?assertNot(maps:is_key(output_config, Legacy)),
+    ?assertMatch(#{type := ~"tool"}, maps:get(tool_choice, Legacy)).
+
+claude5_body_drops_temperature(_Config) ->
+    Req = (claude5_req())#{temperature => 0.2, stop_sequences => [~"END"]},
+    {ok, Body} = gakudan_llm_anthropic:request_body(Req, #{}),
+    ?assertNot(maps:is_key(temperature, Body)),
+    ?assertEqual([~"END"], maps:get(stop_sequences, Body)),
+    ?assertEqual(16000, maps:get(max_tokens, Body)),
+    ?assertEqual(
+        2048, maps:get(max_tokens, gakudan_llm_anthropic:build_body(Req, #{max_tokens => 2048}))
+    ),
+    Legacy = gakudan_llm_anthropic:build_body(Req#{model => ~"claude-sonnet-4-6"}, #{}),
+    ?assertEqual(0.2, maps:get(temperature, Legacy)),
+    ?assertEqual(4096, maps:get(max_tokens, Legacy)).
+
+claude5_refuses_forced_tool_choice(_Config) ->
+    Req = claude5_req(),
+    [
+        ?assertEqual(
+            {error, {unsupported, {tool_choice, C}}},
+            gakudan_llm_anthropic:request_body(Req#{tool_choice => C}, #{})
+        )
+     || C <- [any, {tool, ~"echo"}]
+    ],
+    [
+        ?assertMatch(
+            {ok, #{tool_choice := #{type := _}}},
+            gakudan_llm_anthropic:request_body(Req#{tool_choice => C}, #{})
+        )
+     || C <- [auto, none]
+    ],
+    ?assertMatch(
+        {ok, #{tool_choice := #{type := ~"any"}}},
+        gakudan_llm_anthropic:request_body(
+            Req#{tool_choice => any, model => ~"claude-opus-4-8"}, #{}
+        )
+    ),
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, any}}},
+        gakudan_llm_anthropic:complete(Req#{tool_choice => any}, #{
+            api_key => ~"k", base_url => ~"http://127.0.0.1:1"
+        })
+    ).
+
+thinking_blocks_parse_and_replay(_Config) ->
+    Wire = [
+        #{~"type" => ~"thinking", ~"thinking" => ~"", ~"signature" => ~"sig=="},
+        #{~"type" => ~"redacted_thinking", ~"data" => ~"opaque"},
+        #{~"type" => ~"text", ~"text" => ~"hi"}
+    ],
+    Raw = iolist_to_binary(
+        json:encode(#{~"content" => Wire, ~"stop_reason" => ~"end_turn"})
+    ),
+    {ok, #{content := Content}} = gakudan_llm_anthropic:parse_response(Raw),
+    ?assertEqual(
+        [
+            #{type => thinking, thinking => ~"", signature => ~"sig=="},
+            #{type => redacted_thinking, data => ~"opaque"},
+            #{type => text, text => ~"hi"}
+        ],
+        Content
+    ),
+    Req = (claude5_req())#{
+        messages => [
+            #{role => user, content => ~"q"},
+            #{role => assistant, content => Content},
+            #{role => user, content => ~"again"}
+        ]
+    },
+    {ok, Body} = gakudan_llm_anthropic:request_body(Req, #{}),
+    #{~"messages" := [_, #{~"content" := Replayed}, _]} =
+        json:decode(iolist_to_binary(json:encode(Body))),
+    ?assertEqual(Wire, Replayed).
+
+stream_accumulates_thinking(_Config) ->
+    Events = [
+        #{
+            ~"type" => ~"content_block_start",
+            ~"index" => 0,
+            ~"content_block" => #{~"type" => ~"thinking", ~"thinking" => ~""}
+        },
+        delta(0, #{~"type" => ~"thinking_delta", ~"thinking" => ~"Let me "}),
+        delta(0, #{~"type" => ~"thinking_delta", ~"thinking" => ~"think."}),
+        delta(0, #{~"type" => ~"signature_delta", ~"signature" => ~"EqQB"}),
+        #{~"type" => ~"content_block_stop", ~"index" => 0},
+        #{
+            ~"type" => ~"content_block_start",
+            ~"index" => 1,
+            ~"content_block" => #{~"type" => ~"redacted_thinking", ~"data" => ~"opaque"}
+        },
+        #{
+            ~"type" => ~"content_block_start",
+            ~"index" => 2,
+            ~"content_block" => #{~"type" => ~"text", ~"text" => ~""}
+        },
+        delta(2, #{~"type" => ~"text_delta", ~"text" => ~"Done."})
+    ],
+    Acc = apply_all(Events),
+    #{content := Content} = gakudan_llm_anthropic:finalise(Acc),
+    ?assertEqual(
+        [
+            #{type => thinking, thinking => ~"Let me think.", signature => ~"EqQB"},
+            #{type => redacted_thinking, data => ~"opaque"},
+            #{type => text, text => ~"Done."}
+        ],
+        Content
+    ).
+
+stream_keeps_unknown_blocks(_Config) ->
+    Block = #{~"type" => ~"fallback", ~"model" => ~"claude-opus-5-5"},
+    Events = [
+        #{~"type" => ~"content_block_start", ~"index" => 0, ~"content_block" => Block},
+        delta(0, #{~"type" => ~"text_delta", ~"text" => ~"ignored"})
+    ],
+    #{content := Content} = gakudan_llm_anthropic:finalise(apply_all(Events)),
+    ?assertEqual([Block], Content).
+
+claude5_req() ->
+    #{
+        model => ~"claude-sonnet-5-5",
+        system => ~"",
+        tools => [],
+        messages => [#{role => user, content => ~"hi"}]
+    }.
+
+delta(Idx, Delta) ->
+    #{~"type" => ~"content_block_delta", ~"index" => Idx, ~"delta" => Delta}.
+
+apply_all(Events) ->
+    apply_all(Events, gakudan_llm_anthropic:fresh_stream_acc()).
+
+apply_all([], Acc) -> Acc;
+apply_all([E | Rest], Acc) -> apply_all(Rest, gakudan_llm_anthropic:apply_anthropic_event(E, Acc)).

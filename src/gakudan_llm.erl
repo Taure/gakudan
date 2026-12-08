@@ -2,7 +2,10 @@
 -moduledoc """
 LLM backend behaviour. Implementations should return a normalised content list
 with `#{type => text, text => ...}` and `#{type => tool_use, id => ..., name => ..., input => ...}`
-blocks, plus a `stop_reason` of `end_turn` or `tool_use`.
+blocks, plus a `stop_reason` of `end_turn` or `tool_use`. Backends for models
+that think may also return `thinking` and `redacted_thinking` blocks; they are
+sent back unchanged in the assistant turn and skipped by backends that do not
+know them.
 
 Backends should include a `usage` map with `input_tokens` and `output_tokens`
 where the underlying provider surfaces them. Telemetry consumers report zero
@@ -21,7 +24,9 @@ it transparently fall back to `complete/2` wrapped in a single
 
 -type content_block() ::
     #{type := text, text := binary()}
-    | #{type := tool_use, id := binary(), name := binary(), input := map()}.
+    | #{type := tool_use, id := binary(), name := binary(), input := map()}
+    | #{type := thinking, thinking := binary(), signature := binary()}
+    | #{type := redacted_thinking, data := binary()}.
 
 -type usage() :: #{
     input_tokens := non_neg_integer(),
@@ -139,7 +144,9 @@ forward_synthetic_events(Subscriber, Ref, #{content := Content}) ->
                 Json = iolist_to_binary(json:encode(Input)),
                 Subscriber !
                     {gakudan_llm_stream, Ref,
-                        {tool_use_input_delta, #{id => Id, partial_json => Json}}}
+                        {tool_use_input_delta, #{id => Id, partial_json => Json}}};
+            (_) ->
+                ok
         end,
         Content
     ).

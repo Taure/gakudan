@@ -144,6 +144,10 @@ translate_content(Blocks, IdMap) when is_list(Blocks) ->
 
 translate_blocks([], IdMap, Acc) ->
     {lists:reverse(Acc), IdMap};
+translate_blocks([#{type := T} | Rest], IdMap, Acc) when
+    T =:= thinking; T =:= redacted_thinking
+->
+    translate_blocks(Rest, IdMap, Acc);
 translate_blocks([B | Rest], IdMap, Acc) ->
     {Part, IdMap1} = translate_block(B, IdMap),
     translate_blocks(Rest, IdMap1, [Part | Acc]).

@@ -1,8 +1,10 @@
 -module(gakudan_streaming_SUITE).
 -include_lib("common_test/include/ct.hrl").
+-include_lib("stdlib/include/assert.hrl").
 
 -export([all/0, init_per_suite/1, end_per_suite/1]).
 -export([
+    synthetic_stream_skips_thinking/1,
     subscriber_receives_text_delta/1,
     subscriber_receives_stream_chunks/1,
     unsubscribe_stops_messages/1,
@@ -13,6 +15,7 @@
 
 all() ->
     [
+        synthetic_stream_skips_thinking,
         subscriber_receives_text_delta,
         subscriber_receives_stream_chunks,
         unsubscribe_stops_messages,
@@ -210,4 +213,19 @@ receive_reports(N, Acc) ->
         {report, Tag, Events} -> receive_reports(N - 1, [{Tag, Events} | Acc])
     after 2000 ->
         error(report_timeout)
+    end.
+
+synthetic_stream_skips_thinking(_Config) ->
+    Ref = make_ref(),
+    Thinking = #{type => thinking, thinking => ~"", signature => ~"sig"},
+    Req = #{model => ~"m", system => ~"", tools => [], messages => []},
+    Opts = #{stream_request_id => Ref, prefix => [Thinking], response_text => ~"done"},
+    {ok, #{content := [Thinking, _]}} = gakudan_llm:stream(non_streaming_stub, Req, Opts, self()),
+    receive
+        {gakudan_llm_stream, Ref, {start, _}} -> ok
+    after 1000 -> ct:fail(no_start)
+    end,
+    receive
+        {gakudan_llm_stream, Ref, Event} -> ?assertEqual({text_delta, ~"done"}, Event)
+    after 1000 -> ct:fail(no_delta)
     end.

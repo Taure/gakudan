@@ -17,7 +17,9 @@
     accepts_valid_config/1,
     endpoint_validates/1,
     rejects_bad_token/1,
-    bad_token_not_logged/1
+    bad_token_not_logged/1,
+    claude5_body_matches_anthropic/1,
+    claude5_refuses_forced_tool_choice/1
 ]).
 -export([log/2]).
 
@@ -36,7 +38,9 @@ all() ->
         accepts_valid_config,
         endpoint_validates,
         rejects_bad_token,
-        bad_token_not_logged
+        bad_token_not_logged,
+        claude5_body_matches_anthropic,
+        claude5_refuses_forced_tool_choice
     ].
 
 init_per_suite(Config) ->
@@ -260,3 +264,26 @@ drain_logs(Acc) ->
         {logged, E} -> drain_logs([E | Acc])
     after 100 -> Acc
     end.
+
+claude5_body_matches_anthropic(_Config) ->
+    Schema = #{type => ~"object"},
+    Req = (req())#{model => ~"claude-sonnet-5-5", response_format => Schema, temperature => 1.0},
+    Body = gakudan_llm_vertex:vertex_body(Req, #{}),
+    ?assertEqual(
+        #{format => #{type => ~"json_schema", schema => Schema}}, maps:get(output_config, Body)
+    ),
+    ?assertNot(maps:is_key(temperature, Body)),
+    ?assertNot(maps:is_key(tool_choice, Body)),
+    ?assertNot(maps:is_key(model, Body)).
+
+claude5_refuses_forced_tool_choice(_Config) ->
+    Req = (req())#{model => ~"claude-sonnet-5-5", tool_choice => {tool, ~"echo"}},
+    Opts = #{project => ~"my-project", location => ~"global", access_token => ~"t"},
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, {tool, ~"echo"}}}},
+        gakudan_llm_vertex:complete(Req, Opts)
+    ),
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, {tool, ~"echo"}}}},
+        gakudan_llm_vertex:stream_call(Req, Opts#{stream_request_id => make_ref()}, self())
+    ).
