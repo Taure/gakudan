@@ -18,5 +18,6 @@ fields() ->
         #kura_field{name = tokens_in, type = integer, nullable = false, default = 0},
         #kura_field{name = tokens_out, type = integer, nullable = false, default = 0},
         #kura_field{name = data, type = binary, nullable = false},
+        #kura_field{name = mac, type = string},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].

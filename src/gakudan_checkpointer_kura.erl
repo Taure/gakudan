@@ -3,22 +3,47 @@
 Default `gakudan_checkpointer` impl backed by `kura`.
 
 Works against any kura backend (`kura_postgres`, `kura_sqlite`, future
-`kura_mysql`). The schema is held in two tables, `gakudan_runs` and
-`gakudan_steps`. Snapshot blobs are stored as `term_to_binary`.
+`kura_mysql`). Runs, step records and tool results are held in
+`gakudan_runs`, `gakudan_steps` and `gakudan_tool_results`, each as a
+`term_to_binary` blob.
 
 Configuration:
 
 ```erlang
-{checkpointer, {gakudan_checkpointer_kura, #{repo => my_repo}}}
+{checkpointer, {gakudan_checkpointer_kura, #{
+    repo => my_repo,
+    key => {env, "GAKUDAN_CHECKPOINT_KEY"}   %% or {my_secrets, checkpoint_key}
+}}}
 ```
 
 `my_repo` must be a module implementing `kura_repo`, configured under
 the `kura` application env in the host application's `sys.config`.
+
+## Authenticated blobs
+
+A snapshot is the run's whole config: its guardrails, its audit sink and the
+key references in it. Resuming one an attacker wrote would run their config,
+so every blob is stored with an HMAC-SHA256 under `key`, a reference resolved
+as `m:gakudan_key` describes, and the MAC is checked before a byte is decoded.
+Each kind has its own domain tag (`gakudan_snapshot/v1`, `gakudan_step/v1`,
+`gakudan_tool_result/v1`) and binds the run id and the record id, so a blob
+moved to another run or row does not verify. A blob that verifies is decoded
+with `binary_to_term/2` `[safe]`.
+
+Loads fail with `{error, snapshot_tampered}` (or `step_tampered`,
+`tool_result_tampered`) on a MAC mismatch or a blob over `max_bytes`
+(default 64 MiB, also refused on save), `{error, snapshot_unauthenticated}`
+on a row written before this, and `{error, snapshot_undecodable}` on an
+intact blob naming an atom this node does not have. `init/1` fails without a
+usable key.
+
+Rows written before the key: run `seal_legacy/1` once after deploying it.
+See [ADR 0027](docs/adr/0027-authenticated-snapshots.md).
 """.
 
 -behaviour(gakudan_checkpointer).
 
--include_lib("kura/include/kura.hrl").
+-include_lib("kernel/include/logger.hrl").
 
 -export([
     init/1,
@@ -32,28 +57,47 @@ the `kura` application env in the host application's `sys.config`.
     load_tool_result/3,
     claim_runs/3,
     renew_leases/4,
-    release_run/3
+    release_run/3,
+    seal_legacy/1
 ]).
 
 -export_type([state/0]).
 
--type state() :: #{repo := module()}.
+-type state() :: #{repo := module(), key := gakudan_key:ref(), max_bytes := pos_integer()}.
+-type kind() :: snapshot | step | tool_result.
+
+-define(MAX_BYTES, 67108864).
+-define(PAGE, 64).
 
 -spec init(map()) -> {ok, state()} | {error, term()}.
+init(#{repo := Repo, key := Ref} = Opts) when is_atom(Repo) ->
+    case {gakudan_key:resolve(Ref), maps:get(max_bytes, Opts, ?MAX_BYTES)} of
+        {{ok, _}, Max} when is_integer(Max), Max > 0 ->
+            {ok, #{repo => Repo, key => Ref, max_bytes => Max}};
+        {{ok, _}, Max} ->
+            {error, {bad_config, {bad_max_bytes, Max}}};
+        {{error, Reason}, _} ->
+            {error, {bad_config, Reason}}
+    end;
 init(#{repo := Repo}) when is_atom(Repo) ->
-    {ok, #{repo => Repo}};
+    {error, {bad_config, missing_key}};
 init(_) ->
     {error, {bad_config, missing_repo}}.
 
 -spec save_snapshot(state(), gakudan_checkpointer:run_snapshot()) ->
     ok | {error, lease_lost | term()}.
-save_snapshot(#{repo := Repo}, Snapshot) ->
-    case maps:get(owner, Snapshot, undefined) of
-        undefined -> save_snapshot_plain(Repo, Snapshot);
-        Owner -> save_snapshot_owned(Repo, Snapshot, Owner)
+save_snapshot(#{repo := Repo} = State, #{run_id := RunId} = Snapshot) ->
+    case pack(State, snapshot, [RunId], Snapshot) of
+        {ok, Blob} ->
+            case maps:get(owner, Snapshot, undefined) of
+                undefined -> save_snapshot_plain(Repo, Snapshot, Blob);
+                Owner -> save_snapshot_owned(Repo, Snapshot, Blob, Owner)
+            end;
+        {error, _} = Err ->
+            Err
     end.
 
-save_snapshot_plain(Repo, Snapshot) ->
+save_snapshot_plain(Repo, Snapshot, Blob) ->
     #{
         run_id := RunId,
         status := Status,
@@ -61,11 +105,10 @@ save_snapshot_plain(Repo, Snapshot) ->
         updated_at := UpdatedAt
     } = Snapshot,
     Now = system_time_datetime(UpdatedAt),
-    Changes = #{
+    Changes = Blob#{
         run_id => RunId,
         status => status_to_binary(Status),
         last_step => LastStep,
-        data => term_to_binary(Snapshot),
         updated_at => Now
     },
     case kura_repo_worker:get(Repo, gakudan_run_schema, RunId) of
@@ -74,7 +117,7 @@ save_snapshot_plain(Repo, Snapshot) ->
                 gakudan_run_schema,
                 Existing,
                 Changes,
-                [status, last_step, data, updated_at]
+                [status, last_step, data, mac, updated_at]
             ),
             normalise(kura_repo_worker:update(Repo, CS));
         {error, not_found} ->
@@ -83,7 +126,7 @@ save_snapshot_plain(Repo, Snapshot) ->
                 gakudan_run_schema,
                 #{},
                 FullChanges,
-                [run_id, status, last_step, data, updated_at, inserted_at]
+                [run_id, status, last_step, data, mac, updated_at, inserted_at]
             ),
             normalise(kura_repo_worker:insert(Repo, CS));
         {error, _} = Err ->
@@ -96,7 +139,7 @@ save_snapshot_plain(Repo, Snapshot) ->
 %% second-resolution (utc_datetime) and derived from the writer's clock, so
 %% across nodes the fence margin absorbs clock skew; keep TTL well above the
 %% renew interval. See ADR 0023.
-save_snapshot_owned(Repo, Snapshot, Owner) ->
+save_snapshot_owned(Repo, Snapshot, Blob, Owner) ->
     #{run_id := RunId, updated_at := UpdatedAt} = Snapshot,
     Ttl = maps:get(lease_ttl_ms, Snapshot, 30000),
     ExpDt = system_time_datetime(UpdatedAt + Ttl),
@@ -106,10 +149,10 @@ save_snapshot_owned(Repo, Snapshot, Owner) ->
         Q2 = kura_query:lock(Q1, ~"FOR UPDATE"),
         case kura_repo_worker:all(Repo, Q2) of
             {ok, []} ->
-                insert_owned(Repo, Snapshot, Owner, ExpDt);
+                insert_owned(Repo, Snapshot, Blob, Owner, ExpDt);
             {ok, [Existing]} ->
                 case owns(maps:get(owner_id, Existing, undefined), Owner) of
-                    true -> update_owned(Repo, Existing, Snapshot, Owner, ExpDt);
+                    true -> update_owned(Repo, Existing, Snapshot, Blob, Owner, ExpDt);
                     false -> lease_lost
                 end;
             {error, _} = Err ->
@@ -125,14 +168,13 @@ save_snapshot_owned(Repo, Snapshot, Owner) ->
         Class:Reason -> {error, {save_snapshot_failed, {Class, Reason}}}
     end.
 
-insert_owned(Repo, Snapshot, Owner, ExpDt) ->
+insert_owned(Repo, Snapshot, Blob, Owner, ExpDt) ->
     #{run_id := RunId, status := Status, last_step := LastStep, updated_at := UpdatedAt} = Snapshot,
     Now = system_time_datetime(UpdatedAt),
-    Changes = #{
+    Changes = Blob#{
         run_id => RunId,
         status => status_to_binary(Status),
         last_step => LastStep,
-        data => term_to_binary(Snapshot),
         updated_at => Now,
         inserted_at => Now,
         owner_id => Owner,
@@ -142,17 +184,16 @@ insert_owned(Repo, Snapshot, Owner, ExpDt) ->
         gakudan_run_schema,
         #{},
         Changes,
-        [run_id, status, last_step, data, updated_at, inserted_at, owner_id, lease_expires_at]
+        [run_id, status, last_step, data, mac, updated_at, inserted_at, owner_id, lease_expires_at]
     ),
     normalise(kura_repo_worker:insert(Repo, CS)).
 
-update_owned(Repo, Existing, Snapshot, Owner, ExpDt) ->
+update_owned(Repo, Existing, Snapshot, Blob, Owner, ExpDt) ->
     #{status := Status, last_step := LastStep, updated_at := UpdatedAt} = Snapshot,
     Now = system_time_datetime(UpdatedAt),
-    Changes = #{
+    Changes = Blob#{
         status => status_to_binary(Status),
         last_step => LastStep,
-        data => term_to_binary(Snapshot),
         updated_at => Now,
         owner_id => Owner,
         lease_expires_at => ExpDt
@@ -161,7 +202,7 @@ update_owned(Repo, Existing, Snapshot, Owner, ExpDt) ->
         gakudan_run_schema,
         Existing,
         Changes,
-        [status, last_step, data, updated_at, owner_id, lease_expires_at]
+        [status, last_step, data, mac, updated_at, owner_id, lease_expires_at]
     ),
     normalise(kura_repo_worker:update(Repo, CS)).
 
@@ -173,12 +214,10 @@ owns(_Other, _Owner) -> false.
 
 -spec load_snapshot(state(), gakudan:run_id()) ->
     {ok, gakudan_checkpointer:run_snapshot()} | {error, not_found | term()}.
-load_snapshot(#{repo := Repo}, RunId) ->
-    case kura_repo_worker:get(Repo, gakudan_run_schema, RunId) of
-        {ok, #{data := Blob}} ->
-            {ok, binary_to_term(Blob)};
-        {error, _} = Err ->
-            Err
+load_snapshot(State, RunId) ->
+    case fetch(State, snapshot, RunId) of
+        {ok, Row} -> unpack(State, snapshot, [RunId], Row);
+        {error, _} = Err -> Err
     end.
 
 -spec list_active(state()) -> {ok, [gakudan:run_id()]} | {error, term()}.
@@ -205,7 +244,7 @@ delete_run(#{repo := Repo}, RunId) ->
     end.
 
 -spec save_step(state(), gakudan_checkpointer:step_record()) -> ok | {error, term()}.
-save_step(#{repo := Repo}, Step) ->
+save_step(#{repo := Repo} = State, Step) ->
     #{
         run_id := RunId,
         step_id := StepId,
@@ -214,36 +253,33 @@ save_step(#{repo := Repo}, Step) ->
         usage := Usage,
         inserted_at := InsertedAt
     } = Step,
-    Now = system_time_datetime(InsertedAt),
-    Changes = #{
-        step_id => StepId,
-        run_id => RunId,
-        agent_id => atom_to_binary(AgentId),
-        turn => Turn,
-        tokens_in => maps:get(input_tokens, Usage, 0),
-        tokens_out => maps:get(output_tokens, Usage, 0),
-        data => term_to_binary(Step),
-        inserted_at => Now
-    },
-    CS = kura_changeset:cast(
-        gakudan_step_schema,
-        #{},
-        Changes,
-        [step_id, run_id, agent_id, turn, tokens_in, tokens_out, data, inserted_at]
-    ),
-    normalise(kura_repo_worker:insert(Repo, CS)).
+    case pack(State, step, [RunId, StepId], Step) of
+        {ok, Blob} ->
+            Changes = Blob#{
+                step_id => StepId,
+                run_id => RunId,
+                agent_id => atom_to_binary(AgentId),
+                turn => Turn,
+                tokens_in => maps:get(input_tokens, Usage, 0),
+                tokens_out => maps:get(output_tokens, Usage, 0),
+                inserted_at => system_time_datetime(InsertedAt)
+            },
+            CS = kura_changeset:cast(gakudan_step_schema, #{}, Changes, maps:keys(Changes)),
+            normalise(kura_repo_worker:insert(Repo, CS));
+        {error, _} = Err ->
+            Err
+    end.
 
 -spec load_step(state(), gakudan:run_id(), binary()) ->
-    {ok, gakudan_checkpointer:step_record()} | {error, not_found}.
-load_step(#{repo := Repo}, _RunId, StepId) ->
-    case kura_repo_worker:get(Repo, gakudan_step_schema, StepId) of
-        {ok, #{data := Blob}} -> {ok, binary_to_term(Blob)};
-        {error, not_found} = NF -> NF;
+    {ok, gakudan_checkpointer:step_record()} | {error, term()}.
+load_step(State, RunId, StepId) ->
+    case fetch(State, step, StepId) of
+        {ok, Row} -> unpack(State, step, [RunId, StepId], Row);
         {error, _} -> {error, not_found}
     end.
 
 -spec save_tool_result(state(), gakudan_checkpointer:tool_result_record()) -> ok | {error, term()}.
-save_tool_result(#{repo := Repo}, Record) ->
+save_tool_result(#{repo := Repo} = State, Record) ->
     #{
         run_id := RunId,
         tool_step_id := ToolStepId,
@@ -252,36 +288,33 @@ save_tool_result(#{repo := Repo}, Record) ->
         tool_name := ToolName,
         inserted_at := InsertedAt
     } = Record,
-    Now = system_time_datetime(InsertedAt),
-    Changes = #{
-        tool_step_id => ToolStepId,
-        run_id => RunId,
-        agent_id => atom_to_binary(AgentId),
-        turn => Turn,
-        tool_name => ToolName,
-        data => term_to_binary(Record),
-        inserted_at => Now
-    },
-    CS = kura_changeset:cast(
-        gakudan_tool_result_schema,
-        #{},
-        Changes,
-        [tool_step_id, run_id, agent_id, turn, tool_name, data, inserted_at]
-    ),
-    normalise(kura_repo_worker:insert(Repo, CS)).
+    case pack(State, tool_result, [RunId, ToolStepId], Record) of
+        {ok, Blob} ->
+            Changes = Blob#{
+                tool_step_id => ToolStepId,
+                run_id => RunId,
+                agent_id => atom_to_binary(AgentId),
+                turn => Turn,
+                tool_name => ToolName,
+                inserted_at => system_time_datetime(InsertedAt)
+            },
+            CS = kura_changeset:cast(gakudan_tool_result_schema, #{}, Changes, maps:keys(Changes)),
+            normalise(kura_repo_worker:insert(Repo, CS));
+        {error, _} = Err ->
+            Err
+    end.
 
 -spec load_tool_result(state(), gakudan:run_id(), binary()) ->
-    {ok, gakudan_checkpointer:tool_result_record()} | {error, not_found}.
-load_tool_result(#{repo := Repo}, _RunId, ToolStepId) ->
-    case kura_repo_worker:get(Repo, gakudan_tool_result_schema, ToolStepId) of
-        {ok, #{data := Blob}} -> {ok, binary_to_term(Blob)};
-        {error, not_found} = NF -> NF;
+    {ok, gakudan_checkpointer:tool_result_record()} | {error, term()}.
+load_tool_result(State, RunId, ToolStepId) ->
+    case fetch(State, tool_result, ToolStepId) of
+        {ok, Row} -> unpack(State, tool_result, [RunId, ToolStepId], Row);
         {error, _} -> {error, not_found}
     end.
 
 -spec claim_runs(state(), gakudan_checkpointer:owner_id(), gakudan_checkpointer:claim_opts()) ->
     {ok, [gakudan_checkpointer:run_snapshot()]} | {error, term()}.
-claim_runs(#{repo := Repo}, OwnerId, #{lease_ttl_ms := Ttl, limit := Limit}) ->
+claim_runs(#{repo := Repo} = State, OwnerId, #{lease_ttl_ms := Ttl, limit := Limit}) ->
     NowMs = erlang:system_time(millisecond),
     NowDt = system_time_datetime(NowMs),
     ExpDt = system_time_datetime(NowMs + Ttl),
@@ -293,20 +326,23 @@ claim_runs(#{repo := Repo}, OwnerId, #{lease_ttl_ms := Ttl, limit := Limit}) ->
             Q1, {'or', [{lease_expires_at, is_nil}, {lease_expires_at, '<', NowDt}]}
         ),
         Q3 = kura_query:order_by(Q2, [{updated_at, asc}]),
-        Q4 = kura_query:limit(Q3, Limit),
+        Q4 = kura_query:limit(kura_query:select_expr(Q3, columns(State, snapshot)), Limit),
         Q5 = kura_query:lock(Q4, ~"FOR UPDATE SKIP LOCKED"),
         case kura_repo_worker:all(Repo, Q5) of
-            {ok, []} ->
-                {ok, []};
             {ok, Rows} ->
-                RunIds = [RunId || #{run_id := RunId} <- Rows],
-                UQ = kura_query:where(
-                    kura_query:from(gakudan_run_schema), {run_id, in, RunIds}
-                ),
-                Updates = #{owner_id => OwnerId, lease_expires_at => ExpDt},
-                case kura_repo_worker:update_all(Repo, UQ, Updates) of
-                    {ok, _} -> {ok, [binary_to_term(D) || #{data := D} <- Rows]};
-                    {error, _} = Err -> Err
+                case verified(State, Rows) of
+                    [] ->
+                        {ok, []};
+                    Snaps ->
+                        RunIds = [RunId || #{run_id := RunId} <- Snaps],
+                        UQ = kura_query:where(
+                            kura_query:from(gakudan_run_schema), {run_id, in, RunIds}
+                        ),
+                        Updates = #{owner_id => OwnerId, lease_expires_at => ExpDt},
+                        case kura_repo_worker:update_all(Repo, UQ, Updates) of
+                            {ok, _} -> {ok, Snaps};
+                            {error, _} = Err -> Err
+                        end
                 end;
             {error, _} = Err ->
                 Err
@@ -353,6 +389,169 @@ release_run(#{repo := Repo}, OwnerId, RunId) ->
         {ok, _} -> ok;
         {error, _} = Err -> Err
     end.
+
+%% An unverified run is left unclaimed and untouched, for whoever investigates.
+verified(State, Rows) ->
+    [
+        Snap
+     || #{run_id := RunId} = Row <- Rows,
+        {ok, Snap} <- [checked(RunId, unpack(State, snapshot, [RunId], Row))]
+    ].
+
+checked(_RunId, {ok, _} = Ok) ->
+    Ok;
+checked(RunId, {error, Reason} = Err) ->
+    ?LOG_ERROR(#{event => gakudan_claim_unverified, run_id => RunId, reason => Reason}),
+    Err.
+
+-doc """
+Authenticate every row written before the checkpointer was keyed, trusting
+it as it is. Run it once after deploying the key and before resuming runs.
+Sealing vouches for whatever the rows hold at that moment, so do it before
+the database could have been written by anyone else. Rows whose blob is over
+`max_bytes` are left unsealed and listed under `skipped`.
+""".
+-spec seal_legacy(state()) ->
+    {ok, #{kind() => non_neg_integer(), skipped := [{kind(), binary()}]}} | {error, term()}.
+seal_legacy(#{key := Ref} = State) ->
+    case gakudan_key:resolve(Ref) of
+        {ok, Key} ->
+            seal_kinds(State, Key, [snapshot, step, tool_result], #{skipped => []});
+        {error, _} = Err ->
+            Err
+    end.
+
+seal_kinds(_State, _Key, [], Acc) ->
+    {ok, Acc};
+seal_kinds(State, Key, [Kind | Rest], Acc) ->
+    case seal_pages(State, Key, Kind, start, Acc#{Kind => 0}) of
+        {ok, Acc1} -> seal_kinds(State, Key, Rest, Acc1);
+        {error, _} = Err -> Err
+    end.
+
+seal_pages(#{repo := Repo} = State, Key, Kind, Cursor, Acc) ->
+    Pk = pk(Kind),
+    Q0 = kura_query:where(kura_query:from(schema(Kind)), {mac, is_nil}),
+    Q1 =
+        case Cursor of
+            start -> Q0;
+            _ -> kura_query:where(Q0, {Pk, '>', Cursor})
+        end,
+    Q2 = kura_query:order_by(Q1, [{Pk, asc}]),
+    Q = kura_query:limit(kura_query:select_expr(Q2, columns(State, Kind)), ?PAGE),
+    case kura_repo_worker:all(Repo, Q) of
+        {ok, []} ->
+            {ok, Acc};
+        {ok, Rows} ->
+            case seal_rows(Repo, Key, Kind, Rows, Acc) of
+                {ok, Acc1} ->
+                    #{Pk := Last} = lists:last(Rows),
+                    seal_pages(State, Key, Kind, Last, Acc1);
+                {error, _} = Err ->
+                    Err
+            end;
+        {error, _} = Err ->
+            Err
+    end.
+
+seal_rows(_Repo, _Key, _Kind, [], Acc) ->
+    {ok, Acc};
+seal_rows(Repo, Key, Kind, [Row | Rest], #{skipped := Skipped} = Acc) ->
+    Pk = pk(Kind),
+    #{Pk := Id} = Row,
+    case Row of
+        #{data := Blob} when is_binary(Blob) ->
+            Mac = gakudan_key:mac(Key, domain(Kind), ids(Kind, Row) ++ [Blob]),
+            Q0 = kura_query:where(kura_query:from(schema(Kind)), {Pk, '=', Id}),
+            Q = kura_query:where(Q0, {mac, is_nil}),
+            case kura_repo_worker:update_all(Repo, Q, #{mac => Mac}) of
+                {ok, _} -> seal_rows(Repo, Key, Kind, Rest, Acc#{Kind := maps:get(Kind, Acc) + 1});
+                {error, _} = Err -> Err
+            end;
+        _ ->
+            seal_rows(Repo, Key, Kind, Rest, Acc#{skipped := [{Kind, Id} | Skipped]})
+    end.
+
+ids(snapshot, #{run_id := RunId}) -> [RunId];
+ids(step, #{run_id := RunId, step_id := Id}) -> [RunId, Id];
+ids(tool_result, #{run_id := RunId, tool_step_id := Id}) -> [RunId, Id].
+
+pack(#{key := Ref, max_bytes := Max}, Kind, Ids, Term) ->
+    Blob = term_to_binary(Term),
+    case {byte_size(Blob) =< Max, gakudan_key:resolve(Ref)} of
+        {false, _} ->
+            {error, {too_large(Kind), byte_size(Blob)}};
+        {true, {ok, Key}} ->
+            {ok, #{data => Blob, mac => gakudan_key:mac(Key, domain(Kind), Ids ++ [Blob])}};
+        {true, {error, _} = Err} ->
+            Err
+    end.
+
+fetch(#{repo := Repo} = State, Kind, Id) ->
+    Q0 = kura_query:where(kura_query:from(schema(Kind)), {pk(Kind), '=', Id}),
+    Q = kura_query:limit(kura_query:select_expr(Q0, columns(State, Kind)), 1),
+    case kura_repo_worker:all(Repo, Q) of
+        {ok, [Row]} -> {ok, Row};
+        {ok, []} -> {error, not_found};
+        {error, _} = Err -> Err
+    end.
+
+%% A blob over max_bytes comes back null rather than being read into memory.
+columns(#{max_bytes := Max}, Kind) ->
+    Data = {fragment, ~"CASE WHEN length(data) <= ? THEN data END", [Max]},
+    [{F, F} || F <- lists:usort([run_id, pk(Kind)])] ++ [{mac, mac}, {data, Data}].
+
+unpack(#{key := Ref}, Kind, Ids, Row) ->
+    case gakudan_key:resolve(Ref) of
+        {ok, Key} -> open(Key, Kind, Ids, Row);
+        {error, _} = Err -> Err
+    end.
+
+open(Key, Kind, Ids, #{data := Blob, mac := Mac}) when is_binary(Blob), is_binary(Mac) ->
+    case gakudan_key:equal(Mac, gakudan_key:mac(Key, domain(Kind), Ids ++ [Blob])) of
+        true -> decode(Kind, Blob);
+        false -> {error, failure(Kind, tampered)}
+    end;
+open(_Key, Kind, _Ids, #{mac := Mac}) when is_binary(Mac) ->
+    {error, failure(Kind, tampered)};
+open(_Key, Kind, _Ids, _Row) ->
+    {error, failure(Kind, unauthenticated)}.
+
+decode(Kind, <<131, Tag, _/binary>> = Blob) when Tag =/= 80 ->
+    try binary_to_term(Blob, [safe]) of
+        Term when is_map(Term) -> {ok, Term};
+        _ -> {error, failure(Kind, undecodable)}
+    catch
+        error:badarg -> {error, failure(Kind, undecodable)}
+    end;
+decode(Kind, _Blob) ->
+    {error, failure(Kind, undecodable)}.
+
+failure(snapshot, tampered) -> snapshot_tampered;
+failure(snapshot, unauthenticated) -> snapshot_unauthenticated;
+failure(snapshot, undecodable) -> snapshot_undecodable;
+failure(step, tampered) -> step_tampered;
+failure(step, unauthenticated) -> step_unauthenticated;
+failure(step, undecodable) -> step_undecodable;
+failure(tool_result, tampered) -> tool_result_tampered;
+failure(tool_result, unauthenticated) -> tool_result_unauthenticated;
+failure(tool_result, undecodable) -> tool_result_undecodable.
+
+too_large(snapshot) -> snapshot_too_large;
+too_large(step) -> step_too_large;
+too_large(tool_result) -> tool_result_too_large.
+
+domain(snapshot) -> ~"gakudan_snapshot/v1";
+domain(step) -> ~"gakudan_step/v1";
+domain(tool_result) -> ~"gakudan_tool_result/v1".
+
+schema(snapshot) -> gakudan_run_schema;
+schema(step) -> gakudan_step_schema;
+schema(tool_result) -> gakudan_tool_result_schema.
+
+pk(snapshot) -> run_id;
+pk(step) -> step_id;
+pk(tool_result) -> tool_step_id.
 
 normalise({ok, _}) -> ok;
 normalise({error, _} = Err) -> Err.

@@ -105,10 +105,10 @@ Two collections live in this contract:
 -callback delete_run(state(), gakudan:run_id()) -> ok | {error, term()}.
 -callback save_step(state(), step_record()) -> ok | {error, term()}.
 -callback load_step(state(), gakudan:run_id(), StepId :: binary()) ->
-    {ok, step_record()} | {error, not_found}.
+    {ok, step_record()} | {error, not_found | term()}.
 -callback save_tool_result(state(), tool_result_record()) -> ok | {error, term()}.
 -callback load_tool_result(state(), gakudan:run_id(), ToolStepId :: binary()) ->
-    {ok, tool_result_record()} | {error, not_found}.
+    {ok, tool_result_record()} | {error, not_found | term()}.
 
 %% Optional, for horizontal scale-out (ADR 0023). A backend that does not
 %% implement these supports single-node operation only; the lease wrappers
@@ -242,7 +242,7 @@ save_step({Mod, State}, Step) ->
 
 -doc "Look up a step record by (run_id, step_id). Telemetry-wrapped.".
 -spec load_step({module(), state()}, gakudan:run_id(), binary()) ->
-    {ok, step_record()} | {error, not_found}.
+    {ok, step_record()} | {error, not_found | term()}.
 load_step({Mod, State}, RunId, StepId) ->
     StartMeta = #{run_id => RunId, kind => step},
     telemetry:span(
@@ -271,7 +271,7 @@ save_tool_result({Mod, State}, Record) ->
 
 -doc "Look up a tool-result record by (run_id, tool_step_id). Telemetry-wrapped.".
 -spec load_tool_result({module(), state()}, gakudan:run_id(), binary()) ->
-    {ok, tool_result_record()} | {error, not_found}.
+    {ok, tool_result_record()} | {error, not_found | term()}.
 load_tool_result({Mod, State}, RunId, ToolStepId) ->
     StartMeta = #{run_id => RunId, kind => tool_result},
     telemetry:span(
