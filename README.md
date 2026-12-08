@@ -255,7 +255,8 @@ Use `as_tools/1` to expose all of the server's discovered tools to an agent:
 
 ```erlang
 tools() ->
-    [my_local_tool | gakudan_mcp_client:as_tools(my_github_mcp)].
+    {ok, McpTools} = gakudan_mcp_client:as_tools(my_github_mcp),
+    [my_local_tool | McpTools].
 ```
 
 Or reference individual MCP tools by name:
