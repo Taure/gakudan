@@ -7,6 +7,7 @@
     body_drops_model_adds_version/1,
     body_keeps_messages_and_system/1,
     endpoint_urls/1,
+    endpoint_hosts/1,
     requires_project/1,
     requires_location/1,
     requires_token/1
@@ -17,6 +18,7 @@ all() ->
         body_drops_model_adds_version,
         body_keeps_messages_and_system,
         endpoint_urls,
+        endpoint_hosts,
         requires_project,
         requires_location,
         requires_token
@@ -28,7 +30,7 @@ init_per_suite(Config) ->
 
 req() ->
     #{
-        model => ~"claude-sonnet-4-5@20250929",
+        model => ~"claude-sonnet-5-5",
         system => ~"be helpful",
         tools => [],
         messages => [#{role => user, content => ~"hi"}]
@@ -54,6 +56,24 @@ endpoint_urls(_Config) ->
     ),
     Stream = gakudan_llm_vertex:endpoint(~"proj", ~"us-east5", ~"claude-x", "streamRawPredict"),
     ?assert(string:find(Stream, ":streamRawPredict") =/= nomatch).
+
+endpoint_hosts(_Config) ->
+    Url = fun(Loc) -> gakudan_llm_vertex:endpoint(~"proj", Loc, ~"claude-x", "rawPredict") end,
+    ?assertEqual(
+        "https://aiplatform.googleapis.com/v1/projects/proj/locations/global"
+        "/publishers/anthropic/models/claude-x:rawPredict",
+        Url(~"global")
+    ),
+    ?assertEqual(
+        "https://aiplatform.eu.rep.googleapis.com/v1/projects/proj/locations/eu"
+        "/publishers/anthropic/models/claude-x:rawPredict",
+        Url(~"eu")
+    ),
+    ?assertEqual(
+        "https://aiplatform.us.rep.googleapis.com/v1/projects/proj/locations/us"
+        "/publishers/anthropic/models/claude-x:rawPredict",
+        Url(~"us")
+    ).
 
 requires_project(_Config) ->
     ?assertEqual(

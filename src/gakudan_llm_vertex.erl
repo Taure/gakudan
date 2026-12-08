@@ -13,13 +13,15 @@ Config:
 ```erlang
 {gakudan_llm_vertex, #{
     project   => ~"my-gcp-project",
-    location  => ~"europe-west1",
+    location  => ~"global",          %% or ~"eu" / ~"us", or a single region
     token_fun => fun my_adc:access_token/0   %% or access_token => ~"ya29..."
 }}
 ```
 
 The model id comes from the agent's `c:gakudan_agent:model/0` (e.g.
-`~"claude-sonnet-4-5@20250929"`). Auth is the host's responsibility:
+`~"claude-sonnet-5-5"`). Claude 5 models are served only from `global` and the
+`us` / `eu` multi-regions; single regions such as `europe-west1` carry Claude
+4.6 and earlier. Auth is the host's responsibility:
 provide `token_fun` (a `fun/0` returning a fresh token, recommended) or a
 static `access_token`, or set `GOOGLE_VERTEX_TOKEN`. gakudan does not
 bundle a Google ADC/OAuth implementation.
@@ -129,16 +131,25 @@ vertex_body(Req, Opts) ->
     Body = gakudan_llm_anthropic:build_body(Req, Opts),
     (maps:remove(model, Body))#{anthropic_version => ?ANTHROPIC_VERSION}.
 
--doc "Build the Vertex `publishers/anthropic` prediction URL for `Action`.".
+-doc """
+Build the Vertex `publishers/anthropic` prediction URL for `Action`.
+
+`global` and the `us` / `eu` multi-regions have their own hosts; any other
+location is a single region served from `<location>-aiplatform.googleapis.com`.
+""".
 -spec endpoint(binary(), binary(), binary(), string()) -> string().
 endpoint(Project, Location, Model, Action) ->
     lists:flatten(
         io_lib:format(
-            "https://~s-aiplatform.googleapis.com/v1/projects/~s/locations/~s"
-            "/publishers/anthropic/models/~s:~s",
-            [Location, Project, Location, Model, Action]
+            "https://~s/v1/projects/~s/locations/~s/publishers/anthropic/models/~s:~s",
+            [host(Location), Project, Location, Model, Action]
         )
     ).
+
+host(~"global") -> "aiplatform.googleapis.com";
+host(~"us") -> "aiplatform.us.rep.googleapis.com";
+host(~"eu") -> "aiplatform.eu.rep.googleapis.com";
+host(Region) -> binary_to_list(Region) ++ "-aiplatform.googleapis.com".
 
 auth_headers(Token) ->
     [{"authorization", "Bearer " ++ binary_to_list(Token)}].
