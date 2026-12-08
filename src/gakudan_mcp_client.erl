@@ -11,7 +11,11 @@ server's tool list, and exposes `list_tools/1`, `get_tool/2`,
 
 Auth is `none`, a static `{bearer, Token}`, or `{oauth2, Config}` - the
 OAuth 2.1 client-credentials grant for OAuth-gated servers, with the token
-fetched, cached, and refreshed automatically. See
+fetched, cached, and refreshed automatically. The bearer token, the client
+secret and the cached access token are replaced by `redacted` in
+`sys:get_status/1` and in crash reports, wherever the client's state appears
+in them. A result the server sends in the wrong shape comes back as
+`{error, {rpc_invalid, Result}}` instead of crashing the client. See
 [ADR 0006](docs/adr/0006-mcp-client.md) and
 [ADR 0015](docs/adr/0015-mcp-oauth.md).
 """.
@@ -19,7 +23,7 @@ fetched, cached, and refreshed automatically. See
 -behaviour(gen_server).
 
 -export([start_link/1, list_tools/1, get_tool/2, call_tool/3, as_tools/1, stop/1]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, format_status/1]).
 
 -export_type([config/0, auth/0, oauth_config/0, tool_spec/0]).
 
@@ -142,6 +146,36 @@ handle_cast(_Msg, State) -> {noreply, State}.
 
 handle_info(_Msg, State) -> {noreply, State}.
 
+format_status(Status) ->
+    maps:map(fun(_Key, Value) -> scrub(Value) end, Status).
+
+%% The state can surface anywhere in a crash report - as the state, inside the
+%% reason, or as a function argument in a stacktrace - so every copy is
+%% redacted, not just the top-level one.
+scrub(#state{} = State) ->
+    State#state{
+        auth = redact_auth(State#state.auth), token_cache = redact_cache(State#state.token_cache)
+    };
+scrub(List) when is_list(List) ->
+    scrub_list(List);
+scrub(Tuple) when is_tuple(Tuple) ->
+    list_to_tuple([scrub(E) || E <- tuple_to_list(Tuple)]);
+scrub(Map) when is_map(Map) ->
+    maps:map(fun(_K, V) -> scrub(V) end, Map);
+scrub(Term) ->
+    Term.
+
+scrub_list([H | T]) -> [scrub(H) | scrub_list(T)];
+scrub_list([]) -> [];
+scrub_list(Tail) -> scrub(Tail).
+
+redact_auth({bearer, _}) -> {bearer, redacted};
+redact_auth({oauth2, #{} = Cfg}) -> {oauth2, Cfg#{client_secret => redacted}};
+redact_auth(Auth) -> Auth.
+
+redact_cache(undefined) -> undefined;
+redact_cache(_) -> redacted.
+
 %% --- protocol helpers ---
 
 handshake(State) ->
@@ -159,9 +193,12 @@ handshake(State) ->
 
 refresh_tools(State) ->
     case json_rpc_call(~"tools/list", #{}, State) of
-        {ok, Result, State1} ->
-            Tools = parse_tools(maps:get(~"tools", Result, [])),
-            {ok, State1#state{tools = Tools}};
+        {ok, #{~"tools" := Tools}, State1} when is_list(Tools) ->
+            {ok, State1#state{tools = parse_tools(Tools)}};
+        {ok, #{} = Result, State1} when not is_map_key(~"tools", Result) ->
+            {ok, State1#state{tools = #{}}};
+        {ok, Result, _State1} ->
+            {error, {rpc_invalid, Result}};
         {error, _} = Err ->
             Err
     end.
@@ -173,8 +210,7 @@ parse_tools(ToolsJson) ->
             description => maps:get(~"description", T, ~""),
             input_schema => maps:get(~"inputSchema", T, #{})
         }}
-     || T <- ToolsJson,
-        Name <- [maps:get(~"name", T)],
+     || #{~"name" := Name} = T <- ToolsJson,
         is_binary(Name)
     ]).
 
@@ -187,23 +223,17 @@ do_call_tool(Name, Input, State) ->
             {{error, Reason}, State}
     end.
 
+tool_result_from_mcp(#{} = Result) ->
+    case {maps:get(~"content", Result, []), maps:get(~"isError", Result, false)} of
+        {Content, true} when is_list(Content) -> {error, collect_text_blocks(Content)};
+        {Content, false} when is_list(Content) -> {ok, collect_text_blocks(Content)};
+        _ -> {error, {rpc_invalid, Result}}
+    end;
 tool_result_from_mcp(Result) ->
-    Content = maps:get(~"content", Result, []),
-    IsError = maps:get(~"isError", Result, false),
-    Text = collect_text_blocks(Content),
-    case IsError of
-        true -> {error, Text};
-        false -> {ok, Text}
-    end.
+    {error, {rpc_invalid, Result}}.
 
 collect_text_blocks(Blocks) ->
-    Texts = [
-        T
-     || B <- Blocks,
-        is_map(B),
-        maps:get(~"type", B, undefined) =:= ~"text",
-        T <- [maps:get(~"text", B, ~"")]
-    ],
+    Texts = [T || #{~"type" := ~"text", ~"text" := T} <- Blocks, is_binary(T)],
     iolist_to_binary(lists:join(~"\n", Texts)).
 
 %% --- JSON-RPC framing over HTTP ---

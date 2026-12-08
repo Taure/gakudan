@@ -18,7 +18,10 @@
     oauth2_401_invalidates_cache_and_retries_once/1,
     oauth2_second_401_is_terminal/1,
     as_tools_returns_gakudan_mcp_tool_refs/1,
-    tool_resolution_through_gakudan_mcp_tool/1
+    tool_resolution_through_gakudan_mcp_tool/1,
+    malformed_call_results_are_errors/1,
+    malformed_tool_list_is_handled/1,
+    status_hides_secrets/1
 ]).
 
 all() ->
@@ -37,7 +40,10 @@ all() ->
         oauth2_401_invalidates_cache_and_retries_once,
         oauth2_second_401_is_terminal,
         as_tools_returns_gakudan_mcp_tool_refs,
-        tool_resolution_through_gakudan_mcp_tool
+        tool_resolution_through_gakudan_mcp_tool,
+        malformed_call_results_are_errors,
+        malformed_tool_list_is_handled,
+        status_hides_secrets
     ].
 
 init_per_testcase(_Name, Config) ->
@@ -278,6 +284,84 @@ tool_resolution_through_gakudan_mcp_tool(_Config) ->
     ?assertEqual(~"echo: world", Output),
     gakudan_mcp_client:stop(Pid),
     mcp_stub_server:stop(Server).
+
+malformed_call_results_are_errors(_Config) ->
+    Results = #{
+        ~"number" => 1,
+        ~"content_not_list" => #{content => 1},
+        ~"null_text" => #{content => [#{type => ~"text", text => null}, ~"junk"]},
+        ~"bad_is_error" => #{content => [], isError => ~"yes"}
+    },
+    Default = default_handler(),
+    Handler = fun
+        (#{~"method" := ~"tools/call", ~"id" := Id, ~"params" := #{~"name" := Name}}) ->
+            rpc_result(Id, maps:get(Name, Results));
+        (Body) ->
+            Default(Body)
+    end,
+    {ok, Server} = mcp_stub_server:start(Handler),
+    {ok, Pid} = start_client(Server),
+    ?assertEqual({error, {rpc_invalid, 1}}, gakudan_mcp_client:call_tool(Pid, ~"number", #{})),
+    ?assertMatch(
+        {error, {rpc_invalid, #{~"content" := 1}}},
+        gakudan_mcp_client:call_tool(Pid, ~"content_not_list", #{})
+    ),
+    ?assertEqual({ok, ~""}, gakudan_mcp_client:call_tool(Pid, ~"null_text", #{})),
+    ?assertMatch(
+        {error, {rpc_invalid, _}}, gakudan_mcp_client:call_tool(Pid, ~"bad_is_error", #{})
+    ),
+    ?assert(is_process_alive(Pid)),
+    gakudan_mcp_client:stop(Pid),
+    mcp_stub_server:stop(Server).
+
+malformed_tool_list_is_handled(_Config) ->
+    process_flag(trap_exit, true),
+    Default = default_handler(),
+    Lists = fun(Tools) ->
+        fun
+            (#{~"method" := ~"tools/list", ~"id" := Id}) -> rpc_result(Id, #{tools => Tools});
+            (Body) -> Default(Body)
+        end
+    end,
+    {ok, Bad} = mcp_stub_server:start(Lists(1)),
+    ?assertMatch({error, {tools_refresh_failed, {rpc_invalid, _}}}, start_client(Bad)),
+    mcp_stub_server:stop(Bad),
+    {ok, Mixed} = mcp_stub_server:start(Lists([1, #{name => 2}, echo_tool_spec()])),
+    {ok, Pid} = start_client(Mixed),
+    ?assertMatch({ok, [#{name := ~"echo"}]}, gakudan_mcp_client:list_tools(Pid)),
+    gakudan_mcp_client:stop(Pid),
+    mcp_stub_server:stop(Mixed).
+
+status_hides_secrets(_Config) ->
+    Secret = ~"client-secret-do-not-log",
+    Token = ~"access-token-do-not-log",
+    {ok, Server} = mcp_stub_server:start(oauth_handler(Token)),
+    Url = stub_url(Server),
+    {ok, Pid} = gakudan_mcp_client:start_link(#{
+        base_url => Url,
+        auth => {oauth2, #{token_url => Url, client_id => ~"cid", client_secret => Secret}}
+    }),
+    Status = term_to_binary(sys:get_status(Pid)),
+    Raw = sys:get_state(Pid),
+    Crash = term_to_binary(
+        gakudan_mcp_client:format_status(#{
+            state => Raw, reason => {badmap, [{gakudan_mcp_client, f, [Raw], []}]}
+        })
+    ),
+    [
+        ?assertEqual(nomatch, binary:match(Bin, [Secret, Token]))
+     || Bin <- [Status, Crash]
+    ],
+    ?assertNotEqual(nomatch, binary:match(term_to_binary(Raw), Secret)),
+    gakudan_mcp_client:stop(Pid),
+    {ok, Server2} = mcp_stub_server:start(default_handler()),
+    {ok, Bearer} = gakudan_mcp_client:start_link(#{
+        base_url => stub_url(Server2), auth => {bearer, Token}
+    }),
+    ?assertEqual(nomatch, binary:match(term_to_binary(sys:get_status(Bearer)), Token)),
+    gakudan_mcp_client:stop(Bearer),
+    mcp_stub_server:stop(Server),
+    mcp_stub_server:stop(Server2).
 
 %% --- helpers ---
 
