@@ -11,7 +11,7 @@ Quickstart:
 {ok, _Pid, RunId} = gakudan:start_run(#{
     agents => [my_planner, my_coder],
     router => {gakudan_router_handoff, #{start => my_planner}},
-    llm    => {gakudan_llm_anthropic, #{model => ~"claude-sonnet-4-6"}}
+    llm    => {gakudan_llm_anthropic, #{model => ~"claude-sonnet-5-5"}}
 }),
 gakudan:send(RunId, ~"Build a small TCP echo server in Erlang."),
 {ok, Transcript} = gakudan:await(RunId, 60_000).
