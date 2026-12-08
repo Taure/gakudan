@@ -43,7 +43,7 @@ system_prompt() ->
 
 tools() -> [].
 
-model() -> ~"claude-sonnet-4-6".
+model() -> ~"claude-sonnet-5-5".
 ```
 
 `id/0` is the atom the router uses to refer to this agent. It does **not** have
@@ -87,7 +87,7 @@ system_prompt() ->
 
 tools() -> [].
 
-model() -> ~"claude-sonnet-4-6".
+model() -> ~"claude-sonnet-5-5".
 ```
 
 `gakudan_router_handoff` runs one agent at a time and switches when the agent
@@ -170,7 +170,7 @@ caching at ~10% of the uncached input-token rate.
 
 For Gemini, swap in `gakudan_llm_gemini` and set `GEMINI_API_KEY`. Agents
 declare their model via the `model/0` callback, so you can mix
-`claude-sonnet-4-6` (your planner) with `claude-haiku-4-5` (cheap tool-using
+`claude-sonnet-5-5` (your planner) with `claude-haiku-5-5` (cheap tool-using
 coder) in the same run.
 
 ## What to read next
