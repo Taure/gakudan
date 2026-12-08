@@ -91,6 +91,15 @@ A `telemetry:span/3` around `RouterMod:next/2`. Emitted from the run statem.
 - Span metadata: `#{run_id, router := module()}`
 - Stop metadata (added): `#{decision := {next, atom()} | done}`
 
+#### `[gakudan, audit, appended]`
+
+Emitted by `gakudan_audit_kura` after each audit row commits (added in
+[ADR 0025](0025-keyed-audit-chain.md)). It is what a host feeds an external
+anchor of each run's chain with; the audit key never appears in it.
+
+- Measurements: `#{seq := pos_integer()}`
+- Metadata: `#{run_id, row_hash := binary()}`
+
 ### Stability
 
 The event names, the keys present in measurements, and the keys present in

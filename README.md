@@ -440,9 +440,20 @@ The default `gakudan_audit_kura` sink writes one append-only row per event
 (any kura backend), lifting `actor.id` and `actor.tenant` into their own
 columns and chaining each run's rows with HMAC-SHA256 under a key the
 database never holds (at least 32 bytes, given by reference as
-`{env, Name}` or `{Mod, Fun}`; there is no unkeyed mode). `verify/2` reports
-`ok`, `{tampered, Ids}`, or `{unverifiable, Ids}` for rows written before the
-chain was keyed - see `m:gakudan_audit_kura` and
+`{env, Name}` or `{Mod, Fun}`; there is no unkeyed mode). Generate the key
+with `openssl rand -base64 48` and use one per deployment. `verify/2` returns
+`{ok, #{rows => N, head => RowHash}}` or `{tampered, Ids}`, and `list/2` only
+decodes a run that verifies. The chain proves content and order, not
+completeness: record each run's row count and head (every append emits
+`[gakudan, audit, appended]`) outside the database to catch deletes at the
+end of a run.
+
+Upgrading from a sink without a key: rows written before it have no `seq` and
+verify as tampered. After deploying the key, run
+`gakudan_audit_kura:seal_legacy(State, RunId)` once for each existing run; a
+run that already wrote keyed rows can only be checked with
+`verify(State, RunId, #{legacy => allow})`, which reports its old rows as
+`{unverifiable, Ids}`. See `m:gakudan_audit_kura` and
 [ADR 0025](docs/adr/0025-keyed-audit-chain.md). Events covered:
 `run_started`, `run_resumed`, `run_interrupted`, `run_stopped`, and every
 guardrail decision (`guardrail_allow` / `guardrail_transform` /
