@@ -25,8 +25,6 @@ fields() ->
         #kura_field{name = prev_hash, type = string, nullable = true},
         #kura_field{name = row_hash, type = string, nullable = true},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false},
-        %% Per-run write order, assigned under the chain lock. Null on rows
-        %% written before the chain was keyed.
         #kura_field{name = seq, type = integer, nullable = true}
     ].
 

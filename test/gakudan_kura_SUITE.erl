@@ -13,7 +13,7 @@ it is safe to run without Docker. Connection is overridable via
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
--export([forged_key/0]).
+-export([audit_key/0, forged_key/0]).
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2]).
 -export([
     ckpt_snapshot_round_trip/1,
@@ -30,7 +30,15 @@ it is safe to run without Docker. Connection is overridable via
     audit_rewrite_without_key_detected/1,
     audit_malicious_data_no_atom_leak/1,
     audit_legacy_rows_unverifiable/1,
-    audit_key/0,
+    audit_null_seq_rewrite_detected/1,
+    audit_sealed_legacy_run_verifies/1,
+    audit_seal_refuses_keyed_run/1,
+    audit_concurrent_first_writes/1,
+    audit_empty_run_not_found/1,
+    audit_oversized_row_is_tampered/1,
+    audit_tampered_head_refuses_append/1,
+    audit_append_emits_telemetry/1,
+    audit_long_chain_pages/1,
     resumer_respawns_active_run/1,
     lease_claim_and_contention/1,
     lease_expiry_reclaim/1,
@@ -58,6 +66,15 @@ all() ->
         audit_rewrite_without_key_detected,
         audit_malicious_data_no_atom_leak,
         audit_legacy_rows_unverifiable,
+        audit_null_seq_rewrite_detected,
+        audit_sealed_legacy_run_verifies,
+        audit_seal_refuses_keyed_run,
+        audit_concurrent_first_writes,
+        audit_empty_run_not_found,
+        audit_oversized_row_is_tampered,
+        audit_tampered_head_refuses_append,
+        audit_append_emits_telemetry,
+        audit_long_chain_pages,
         resumer_respawns_active_run,
         lease_claim_and_contention,
         lease_expiry_reclaim,
@@ -194,13 +211,16 @@ audit_verify_intact_chain(_Config) ->
     S = audit_sink(),
     RunId = ~"run-audit-ok",
     [ok = gakudan_audit_kura:record(S, audit_event(T, RunId)) || T <- chain_types()],
-    ?assertEqual(ok, gakudan_audit_kura:verify(S, RunId)).
+    {ok, #{rows := 4, head := Head}} = gakudan_audit_kura:verify(S, RunId),
+    #{rows := [#{row_hash := Head}]} = kura_db:query(
+        ?REPO, ~"SELECT row_hash FROM gakudan_audit WHERE run_id = $1 AND seq = 4", [RunId]
+    ).
 
 audit_tamper_breaks_chain(_Config) ->
     S = audit_sink(),
     RunId = ~"run-audit-tamper",
     [ok = gakudan_audit_kura:record(S, audit_event(T, RunId)) || T <- chain_types()],
-    ?assertEqual(ok, gakudan_audit_kura:verify(S, RunId)),
+    ?assertMatch({ok, _}, gakudan_audit_kura:verify(S, RunId)),
     %% Delete a middle row out from under the chain: the next row's prev-link
     %% no longer matches, so the chain must report tampering.
     #{command := delete} = kura_db:query(
@@ -221,7 +241,7 @@ audit_same_ms_events_verify_clean(_Config) ->
         })
      || T <- Turns
     ],
-    ?assertEqual(ok, gakudan_audit_kura:verify(S, RunId)),
+    ?assertMatch({ok, #{rows := 20}}, gakudan_audit_kura:verify(S, RunId)),
     {ok, Events} = gakudan_audit_kura:list(S, RunId),
     ?assertEqual(Turns, [maps:get(turn, E) || E <- Events]).
 
@@ -248,7 +268,7 @@ audit_concurrent_writers_verify_clean(_Config) ->
      || Pid <- Pids
     ]),
     ?assertEqual(lists:duplicate(40, ok), Results),
-    ?assertEqual(ok, gakudan_audit_kura:verify(S, RunId)),
+    ?assertMatch({ok, #{rows := 41}}, gakudan_audit_kura:verify(S, RunId)),
     #{rows := Seqs} = kura_db:query(
         ?REPO, ~"SELECT seq FROM gakudan_audit WHERE run_id = $1 ORDER BY seq", [RunId]
     ),
@@ -267,7 +287,7 @@ audit_rewrite_without_key_detected(_Config) ->
     ),
     Forged = [run_started, guardrail_allow, guardrail_allow, run_stopped],
     [ok = gakudan_audit_kura:record(Forger, audit_event(T, RunId)) || T <- Forged],
-    ?assertEqual(ok, gakudan_audit_kura:verify(Forger, RunId)),
+    ?assertMatch({ok, _}, gakudan_audit_kura:verify(Forger, RunId)),
     ?assertMatch({tampered, [_, _, _, _]}, gakudan_audit_kura:verify(S, RunId)).
 
 audit_malicious_data_no_atom_leak(_Config) ->
@@ -280,33 +300,183 @@ audit_malicious_data_no_atom_leak(_Config) ->
         [poison(20_000), RunId]
     ),
     Before = erlang:system_info(atom_count),
-    ?assertMatch({tampered, [_]}, gakudan_audit_kura:verify(S, RunId)),
-    ?assertMatch({error, {undecodable, _}}, gakudan_audit_kura:list(S, RunId)),
+    {tampered, [Id]} = gakudan_audit_kura:verify(S, RunId),
+    ?assertEqual({error, {tampered, [Id]}}, gakudan_audit_kura:list(S, RunId)),
     ?assertEqual(Before, erlang:system_info(atom_count)).
 
 audit_legacy_rows_unverifiable(_Config) ->
     S = audit_sink(),
     RunId = ~"run-audit-legacy",
-    #{command := insert} = kura_db:query(
-        ?REPO,
-        <<
-            "INSERT INTO gakudan_audit (id, run_id, type, data, event_hash, prev_hash, row_hash,"
-            " inserted_at) VALUES ($1, $2, 'run_started', $3, 'h', 'genesis', 'legacy-tail', now())"
-        >>,
-        [~"aud-0000000000001-legacy", RunId, term_to_binary(audit_event(run_started, RunId))]
-    ),
+    insert_legacy(RunId, ~"aud-0000000000001-legacy"),
+    Allow = #{legacy => allow},
+    ?assertEqual({tampered, [~"aud-0000000000001-legacy"]}, gakudan_audit_kura:verify(S, RunId)),
     ?assertEqual(
-        {unverifiable, [~"aud-0000000000001-legacy"]}, gakudan_audit_kura:verify(S, RunId)
+        {unverifiable, [~"aud-0000000000001-legacy"]}, gakudan_audit_kura:verify(S, RunId, Allow)
     ),
     ok = gakudan_audit_kura:record(S, audit_event(guardrail_allow, RunId)),
     ok = gakudan_audit_kura:record(S, audit_event(run_stopped, RunId)),
     ?assertEqual(
-        {unverifiable, [~"aud-0000000000001-legacy"]}, gakudan_audit_kura:verify(S, RunId)
+        {unverifiable, [~"aud-0000000000001-legacy"]}, gakudan_audit_kura:verify(S, RunId, Allow)
     ),
+    ?assertMatch(
+        {error, {tampered, [~"aud-0000000000001-legacy"]}}, gakudan_audit_kura:list(S, RunId)
+    ),
+    ?assertMatch({ok, [_, _, _]}, gakudan_audit_kura:list(S, RunId, Allow)),
     #{rows := [#{prev_hash := Prev}]} = kura_db:query(
         ?REPO, ~"SELECT prev_hash FROM gakudan_audit WHERE run_id = $1 AND seq = 1", [RunId]
     ),
     ?assertEqual(~"legacy-tail", Prev).
+
+audit_null_seq_rewrite_detected(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-null-seq",
+    [ok = gakudan_audit_kura:record(S, audit_event(T, RunId)) || T <- chain_types()],
+    %% Without the key, the forger passes the rows off as pre-upgrade legacy.
+    #{command := update} = kura_db:query(
+        ?REPO, ~"UPDATE gakudan_audit SET seq = NULL WHERE run_id = $1", [RunId]
+    ),
+    ?assertMatch({tampered, [_, _, _, _]}, gakudan_audit_kura:verify(S, RunId)),
+    ?assertMatch({error, {tampered, [_, _, _, _]}}, gakudan_audit_kura:list(S, RunId)).
+
+audit_sealed_legacy_run_verifies(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-seal",
+    Ids = [~"aud-0000000000001-b", ~"aud-0000000000001-a", ~"aud-0000000000002-c"],
+    [insert_legacy(RunId, Id) || Id <- Ids],
+    ?assertMatch({tampered, [_, _, _]}, gakudan_audit_kura:verify(S, RunId)),
+    ?assertEqual({ok, 3}, gakudan_audit_kura:seal_legacy(S, RunId)),
+    ?assertMatch({ok, #{rows := 3}}, gakudan_audit_kura:verify(S, RunId)),
+    ok = gakudan_audit_kura:record(S, audit_event(run_resumed, RunId)),
+    ?assertMatch({ok, #{rows := 4}}, gakudan_audit_kura:verify(S, RunId)),
+    #{rows := Seqs} = kura_db:query(
+        ?REPO, ~"SELECT id, seq FROM gakudan_audit WHERE run_id = $1 ORDER BY seq", [RunId]
+    ),
+    ?assertEqual(lists:sort(Ids), [Id || #{id := Id} <- lists:sublist(Seqs, 3)]),
+    ?assertEqual({error, already_keyed}, gakudan_audit_kura:seal_legacy(S, RunId)).
+
+audit_seal_refuses_keyed_run(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-seal-keyed",
+    ?assertEqual({error, not_found}, gakudan_audit_kura:seal_legacy(S, RunId)),
+    insert_legacy(RunId, ~"aud-0000000000001-legacy"),
+    ok = gakudan_audit_kura:record(S, audit_event(run_resumed, RunId)),
+    ?assertEqual({error, already_keyed}, gakudan_audit_kura:seal_legacy(S, RunId)).
+
+audit_concurrent_first_writes(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-first-race",
+    Parent = self(),
+    Go = make_ref(),
+    Pids = [
+        spawn_link(fun() ->
+            receive
+                Go -> ok
+            end,
+            Parent !
+                {done, self(),
+                    gakudan_audit_kura:record(S, (audit_event(run_started, RunId))#{turn => W})}
+        end)
+     || W <- lists:seq(1, 8)
+    ],
+    [P ! Go || P <- Pids],
+    Results = [
+        receive
+            {done, P, R} -> R
+        after 30_000 -> ct:fail({stuck, P})
+        end
+     || P <- Pids
+    ],
+    ?assertEqual(lists:duplicate(8, ok), Results),
+    ?assertMatch({ok, #{rows := 8}}, gakudan_audit_kura:verify(S, RunId)).
+
+audit_empty_run_not_found(_Config) ->
+    S = audit_sink(),
+    ?assertEqual({error, not_found}, gakudan_audit_kura:verify(S, ~"run-audit-none")),
+    ?assertEqual({ok, []}, gakudan_audit_kura:list(S, ~"run-audit-none")).
+
+audit_oversized_row_is_tampered(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-oversized",
+    [ok = gakudan_audit_kura:record(S, audit_event(T, RunId)) || T <- chain_types()],
+    #{command := update} = kura_db:query(
+        ?REPO,
+        ~"UPDATE gakudan_audit SET data = $1 WHERE run_id = $2 AND seq = 2",
+        [binary:copy(~"x", 2 * 1048576), RunId]
+    ),
+    {tampered, [Id]} = gakudan_audit_kura:verify(S, RunId),
+    #{rows := [#{seq := 2}]} = kura_db:query(
+        ?REPO, ~"SELECT seq FROM gakudan_audit WHERE id = $1", [Id]
+    ),
+    ?assertEqual({error, {tampered, [Id]}}, gakudan_audit_kura:list(S, RunId)).
+
+audit_tampered_head_refuses_append(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-head",
+    [ok = gakudan_audit_kura:record(S, audit_event(T, RunId)) || T <- chain_types()],
+    #{command := update} = kura_db:query(
+        ?REPO,
+        ~"UPDATE gakudan_audit SET type = 'guardrail_allow' WHERE run_id = $1 AND seq = 4",
+        [RunId]
+    ),
+    ?assertEqual(
+        {error, chain_head_tampered},
+        gakudan_audit_kura:record(S, audit_event(run_resumed, RunId))
+    ).
+
+audit_append_emits_telemetry(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-telemetry",
+    Ref = make_ref(),
+    Parent = self(),
+    HandlerId = {?MODULE, Ref},
+    ok = telemetry:attach(
+        HandlerId,
+        [gakudan, audit, appended],
+        fun(_Event, Measurements, Meta, _) -> Parent ! {Ref, Measurements, Meta} end,
+        undefined
+    ),
+    try
+        [ok = gakudan_audit_kura:record(S, audit_event(T, RunId)) || T <- chain_types()],
+        Seen = [
+            receive
+                {Ref, #{seq := Seq}, #{run_id := RunId, row_hash := H}} -> {Seq, H}
+            after 5_000 -> ct:fail(no_telemetry)
+            end
+         || _ <- chain_types()
+        ],
+        ?assertEqual([1, 2, 3, 4], [Seq || {Seq, _} <- Seen]),
+        {ok, #{head := Head}} = gakudan_audit_kura:verify(S, RunId),
+        ?assertMatch({4, Head}, lists:last(Seen))
+    after
+        telemetry:detach(HandlerId)
+    end.
+
+audit_long_chain_pages(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-long",
+    Turns = lists:seq(1, 150),
+    [
+        ok = gakudan_audit_kura:record(S, (audit_event(guardrail_allow, RunId))#{turn => T})
+     || T <- Turns
+    ],
+    ?assertMatch({ok, #{rows := 150}}, gakudan_audit_kura:verify(S, RunId)),
+    {ok, Events} = gakudan_audit_kura:list(S, RunId),
+    ?assertEqual(Turns, [maps:get(turn, E) || E <- Events]),
+    #{command := update} = kura_db:query(
+        ?REPO, ~"UPDATE gakudan_audit SET turn = 0 WHERE run_id = $1 AND seq = 130", [RunId]
+    ),
+    ?assertMatch({tampered, [_]}, gakudan_audit_kura:verify(S, RunId)).
+
+insert_legacy(RunId, Id) ->
+    #{command := insert} = kura_db:query(
+        ?REPO,
+        ~"""
+        INSERT INTO gakudan_audit (id, run_id, type, data, event_hash, prev_hash, row_hash,
+        inserted_at) VALUES ($1, $2, 'run_started', $3, 'h', 'genesis', 'legacy-tail', now())
+        """,
+        [Id, RunId, term_to_binary(audit_event(run_started, RunId))]
+    ),
+    ok.
 
 audit_key() -> binary:copy(~"k", 32).
 
