@@ -28,7 +28,8 @@
     finalise_defaults_stop_reason_when_tool_present/1,
     e2e_text_only_stream/1,
     e2e_stream_split_across_chunks/1,
-    e2e_tool_use_stream/1
+    e2e_tool_use_stream/1,
+    thinking_blocks_are_skipped/1
 ]).
 
 all() ->
@@ -57,7 +58,8 @@ all() ->
         finalise_defaults_stop_reason_when_tool_present,
         e2e_text_only_stream,
         e2e_stream_split_across_chunks,
-        e2e_tool_use_stream
+        e2e_tool_use_stream,
+        thinking_blocks_are_skipped
     ].
 
 text_only_request_omits_tools_and_system(_Config) ->
@@ -622,3 +624,16 @@ encode_sse(Events) ->
          || E <- Events
         ]
     ).
+
+thinking_blocks_are_skipped(_Config) ->
+    [Translated] = gakudan_llm_gemini:translate_messages([
+        #{
+            role => assistant,
+            content => [
+                #{type => thinking, thinking => ~"", signature => ~"sig"},
+                #{type => redacted_thinking, data => ~"opaque"},
+                #{type => text, text => ~"answer"}
+            ]
+        }
+    ]),
+    ?assertEqual([#{text => ~"answer"}], maps:get(parts, Translated)).

@@ -2,14 +2,16 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
--export([all/0, init_per_suite/1]).
+-export([all/0, init_per_suite/1, end_per_suite/1]).
 -export([
     body_drops_model_adds_version/1,
     body_keeps_messages_and_system/1,
     endpoint_urls/1,
     requires_project/1,
     requires_location/1,
-    requires_token/1
+    requires_token/1,
+    claude5_body_matches_anthropic/1,
+    claude5_refuses_forced_tool_choice/1
 ]).
 
 all() ->
@@ -19,12 +21,17 @@ all() ->
         endpoint_urls,
         requires_project,
         requires_location,
-        requires_token
+        requires_token,
+        claude5_body_matches_anthropic,
+        claude5_refuses_forced_tool_choice
     ].
 
 init_per_suite(Config) ->
     os:unsetenv("GOOGLE_VERTEX_TOKEN"),
     Config.
+
+end_per_suite(_Config) ->
+    ok.
 
 req() ->
     #{
@@ -71,4 +78,27 @@ requires_token(_Config) ->
     ?assertEqual(
         {error, {bad_config, missing_access_token}},
         gakudan_llm_vertex:complete(req(), #{project => ~"p", location => ~"l"})
+    ).
+
+claude5_body_matches_anthropic(_Config) ->
+    Schema = #{type => ~"object"},
+    Req = (req())#{model => ~"claude-sonnet-5-5", response_format => Schema, temperature => 1.0},
+    Body = gakudan_llm_vertex:vertex_body(Req, #{}),
+    ?assertEqual(
+        #{format => #{type => ~"json_schema", schema => Schema}}, maps:get(output_config, Body)
+    ),
+    ?assertNot(maps:is_key(temperature, Body)),
+    ?assertNot(maps:is_key(tool_choice, Body)),
+    ?assertNot(maps:is_key(model, Body)).
+
+claude5_refuses_forced_tool_choice(_Config) ->
+    Req = (req())#{model => ~"claude-sonnet-5-5", tool_choice => {tool, ~"echo"}},
+    Opts = #{project => ~"p", location => ~"global", access_token => ~"t"},
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, {tool, ~"echo"}}}},
+        gakudan_llm_vertex:complete(Req, Opts)
+    ),
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, {tool, ~"echo"}}}},
+        gakudan_llm_vertex:stream_call(Req, Opts#{stream_request_id => make_ref()}, self())
     ).
