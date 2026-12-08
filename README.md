@@ -428,16 +428,22 @@ intervened. Configure a sink and attach an actor:
 {ok, _Pid, RunId} = gakudan:start_run(#{
     agents => [...], router => ..., llm => ...,
     actor => #{id => ~"u_123", tenant => ~"team_payments"},
-    audit => {gakudan_audit_kura, #{repo => my_repo, on_error => fail_closed}}
+    audit => {gakudan_audit_kura, #{
+        repo => my_repo,
+        key => {env, "GAKUDAN_AUDIT_KEY"},
+        on_error => fail_closed
+    }}
 }).
 ```
 
 The default `gakudan_audit_kura` sink writes one append-only row per event
 (any kura backend), lifting `actor.id` and `actor.tenant` into their own
-columns and hashing each row into a per-run chain. The chain is unkeyed and
-stored alongside the data it protects, so it detects corruption and casual
-tampering, not an attacker with write access - see `m:gakudan_audit_kura` and
-issue #68. Events covered:
+columns and chaining each run's rows with HMAC-SHA256 under a key the
+database never holds (at least 32 bytes, given by reference as
+`{env, Name}` or `{Mod, Fun}`; there is no unkeyed mode). `verify/2` reports
+`ok`, `{tampered, Ids}`, or `{unverifiable, Ids}` for rows written before the
+chain was keyed - see `m:gakudan_audit_kura` and
+[ADR 0025](docs/adr/0025-keyed-audit-chain.md). Events covered:
 `run_started`, `run_resumed`, `run_interrupted`, `run_stopped`, and every
 guardrail decision (`guardrail_allow` / `guardrail_transform` /
 `guardrail_block`). `on_error` is `log` (warn and continue) or

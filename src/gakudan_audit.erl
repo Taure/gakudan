@@ -11,11 +11,13 @@ A sink is configured per run or as an app-env default, exactly like the
 checkpointer:
 
 ```erlang
-audit => {gakudan_audit_kura, #{repo => my_repo, on_error => fail_closed}}
+audit => {gakudan_audit_kura, #{
+    repo => my_repo, key => {env, "GAKUDAN_AUDIT_KEY"}, on_error => fail_closed
+}}
 ```
 
 ```erlang
-{gakudan, [{default_audit, {gakudan_audit_kura, #{repo => my_repo}}}]}
+{gakudan, [{default_audit, {gakudan_audit_kura, #{repo => my_repo, key => {env, "GAKUDAN_AUDIT_KEY"}}}}]}
 ```
 
 With no sink configured every call is a no-op. gakudan ships
