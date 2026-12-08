@@ -173,7 +173,9 @@ gakudan:start_run(#{
     agents       => [...],
     router       => {...},
     llm          => {...},
-    checkpointer => {gakudan_checkpointer_kura, #{repo => my_repo}}
+    checkpointer => {gakudan_checkpointer_kura, #{
+        repo => my_repo, key => {env, "GAKUDAN_CHECKPOINT_KEY"}
+    }}
 }).
 ```
 
