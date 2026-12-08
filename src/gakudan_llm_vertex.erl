@@ -19,9 +19,10 @@ Config:
 ```
 
 The model id comes from the agent's `c:gakudan_agent:model/0` (e.g.
-`~"claude-sonnet-5-5"`). Claude 5 models are served only from `global` and the
-`us` / `eu` multi-regions; single regions such as `europe-west1` carry Claude
-4.6 and earlier. Auth is the host's responsibility:
+`~"claude-sonnet-4-6"`; Claude 4.6 and later take the bare id, older models
+an `@` snapshot suffix). Single regions such as `europe-west1` serve Claude
+Sonnet 4.6 and earlier; newer models are served only from `global` and the
+`us` / `eu` multi-regions. Auth is the host's responsibility:
 provide `token_fun` (a `fun/0` returning a fresh token, recommended) or a
 static `access_token`, or set `GOOGLE_VERTEX_TOKEN`. gakudan does not
 bundle a Google ADC/OAuth implementation.

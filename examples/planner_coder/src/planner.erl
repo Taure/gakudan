@@ -19,4 +19,4 @@ system_prompt() ->
 
 tools() -> [].
 
-model() -> ~"claude-sonnet-5-5".
+model() -> ~"claude-sonnet-4-6".

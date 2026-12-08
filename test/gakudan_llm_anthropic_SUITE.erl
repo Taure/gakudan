@@ -96,7 +96,7 @@ only_last_tool_gets_cache_control(_Config) ->
 build_body_caches_system_and_tools(_Config) ->
     Body = gakudan_llm_anthropic:build_body(
         #{
-            model => ~"claude-sonnet-5-5",
+            model => ~"claude-sonnet-4-6",
             system => ~"You are an agent.",
             tools => [
                 #{name => ~"echo", description => ~"Echo.", input_schema => #{}}
@@ -109,12 +109,12 @@ build_body_caches_system_and_tools(_Config) ->
     ?assertEqual(#{type => ephemeral}, maps:get(cache_control, SystemBlock)),
     [ToolBlock] = maps:get(tools, Body),
     ?assertEqual(#{type => ephemeral}, maps:get(cache_control, ToolBlock)),
-    ?assertEqual(~"claude-sonnet-5-5", maps:get(model, Body)).
+    ?assertEqual(~"claude-sonnet-4-6", maps:get(model, Body)).
 
 build_body_with_no_tools_omits_tools_key(_Config) ->
     Body = gakudan_llm_anthropic:build_body(
         #{
-            model => ~"claude-sonnet-5-5",
+            model => ~"claude-sonnet-4-6",
             system => ~"You are an agent.",
             tools => [],
             messages => [#{role => user, content => ~"hi"}]
@@ -126,7 +126,7 @@ build_body_with_no_tools_omits_tools_key(_Config) ->
 build_body_threads_generation_options(_Config) ->
     Body = gakudan_llm_anthropic:build_body(
         #{
-            model => ~"claude-sonnet-5-5",
+            model => ~"claude-sonnet-4-6",
             system => ~"sys",
             tools => [],
             messages => [#{role => user, content => ~"hi"}],
@@ -143,7 +143,7 @@ build_body_threads_generation_options(_Config) ->
 build_body_request_max_tokens_overrides_opts(_Config) ->
     Body = gakudan_llm_anthropic:build_body(
         #{
-            model => ~"claude-sonnet-5-5",
+            model => ~"claude-sonnet-4-6",
             system => ~"sys",
             tools => [],
             messages => [#{role => user, content => ~"hi"}],
@@ -256,7 +256,7 @@ parse_response_handles_missing_usage(_Config) ->
 no_api_key_returns_error(_Config) ->
     os:unsetenv("ANTHROPIC_API_KEY"),
     Req = #{
-        model => ~"claude-sonnet-5-5",
+        model => ~"claude-sonnet-4-6",
         system => ~"sys",
         tools => [],
         messages => [#{role => user, content => ~"hi"}]
