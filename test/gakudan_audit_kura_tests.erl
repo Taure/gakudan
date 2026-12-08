@@ -47,6 +47,10 @@ init_env_key_test() ->
         {error, {bad_config, {bad_key, unset}}},
         gakudan_audit_kura:init(#{repo => some_repo, key => {env, ?VAR}})
     ),
+    ?assertEqual(
+        {error, {bad_config, {bad_key, bad_ref}}},
+        gakudan_audit_kura:init(#{repo => some_repo, key => {env, "A=B"}})
+    ),
     os:putenv(?VAR, binary_to_list(key())),
     try
         ?assertMatch(
@@ -66,9 +70,14 @@ intact_chain_passes_test() ->
     ?assertEqual([], gakudan_audit_kura:tampered_rows(key(), Rows)).
 
 same_timestamp_chain_passes_test() ->
-    Rows = chain([event(#{type => T}) || T <- [run_started, guardrail_allow, guardrail_block]]),
-    Shuffled = [R || {_, R} <- lists:sort([{rand:uniform(), R} || R <- Rows])],
-    ?assertEqual([], gakudan_audit_kura:tampered_rows(key(), chain_order(Shuffled))).
+    %% Same millisecond, random suffixes that sort in reverse of write order:
+    %% only seq order walks this chain cleanly.
+    Ids = [~"aud-0000000000001-ff", ~"aud-0000000000001-80", ~"aud-0000000000001-01"],
+    Events = [event(#{type => T}) || T <- [run_started, guardrail_allow, guardrail_block]],
+    Rows = chain(Events, key(), gakudan_audit_kura:genesis(), Ids),
+    ?assertEqual([], gakudan_audit_kura:tampered_rows(key(), Rows)),
+    ByIdOrder = lists:sort(fun(A, B) -> id(A) =< id(B) end, Rows),
+    ?assertNotEqual([], gakudan_audit_kura:tampered_rows(key(), ByIdOrder)).
 
 edited_row_is_flagged_test() ->
     [R1, R2] = chain([event(), event(#{type => run_stopped})]),
@@ -89,7 +98,28 @@ deleted_row_is_flagged_test() ->
 swapped_rows_are_flagged_test() ->
     [R1, R2, R3] = chain([event(), event(#{type => run_resumed}), event(#{type => run_stopped})]),
     Swapped = [R1, R3#{seq => 2}, R2#{seq => 3}],
-    ?assertNotEqual([], gakudan_audit_kura:tampered_rows(key(), Swapped)).
+    ?assertEqual([id(R3), id(R2)], gakudan_audit_kura:tampered_rows(key(), Swapped)).
+
+last_seq_edit_is_flagged_test() ->
+    [R1, R2, R3] = chain([event(), event(#{type => run_resumed}), event(#{type => run_stopped})]),
+    ?assertEqual([id(R3)], gakudan_audit_kura:tampered_rows(key(), [R1, R2, R3#{seq => 7}])).
+
+null_seq_is_flagged_test() ->
+    [R1, R2] = chain([event(), event(#{type => run_stopped})]),
+    ?assertEqual([id(R2)], gakudan_audit_kura:tampered_rows(key(), [R1, R2#{seq => undefined}])).
+
+oversized_or_missing_data_is_flagged_test() ->
+    [R1, R2] = chain([event(), event(#{type => run_stopped})]),
+    ?assertEqual([id(R2)], gakudan_audit_kura:tampered_rows(key(), [R1, R2#{data => undefined}])).
+
+mac_refuses_unexpected_field_values_test() ->
+    [R1] = chain([event()]),
+    ?assertError(function_clause, gakudan_audit_kura:row_mac(key(), R1#{turn => not_an_integer})).
+
+only_the_seq_index_conflict_is_retried_test() ->
+    ?assert(gakudan_audit_kura:retryable([{run_id, ~"has already been taken"}])),
+    ?assertNot(gakudan_audit_kura:retryable([{run_id, ~"can't be blank"}])),
+    ?assertNot(gakudan_audit_kura:retryable([{audit, ~"has already been taken"}])).
 
 rewrite_without_key_is_flagged_test() ->
     %% The attacker rewrites a block into an allow and recomputes every hash
@@ -100,13 +130,6 @@ rewrite_without_key_is_flagged_test() ->
         [id(R) || R <- Rewritten],
         gakudan_audit_kura:tampered_rows(key(), Rewritten)
     ).
-
-legacy_rows_precede_keyed_rows_test() ->
-    Legacy = #{id => ~"aud-0000000000001-aa", row_hash => ~"legacy-tail", data => ~"x"},
-    [K1, K2] = chain([event(), event(#{type => run_stopped})], key(), ~"legacy-tail"),
-    Ordered = chain_order([K2, Legacy, K1]),
-    ?assertEqual([Legacy, K1, K2], Ordered),
-    ?assertEqual([], gakudan_audit_kura:tampered_rows(key(), Ordered)).
 
 verify_never_decodes_test() ->
     Before = erlang:system_info(atom_count),
@@ -172,9 +195,6 @@ poison(N) ->
     ],
     iolist_to_binary([<<131, 108, N:32>>, Atoms, <<106>>]).
 
-chain_order(Rows) ->
-    gakudan_audit_kura:chain_order(Rows).
-
 %% Build a valid chain of rows from a list of events, as the sink would.
 chain(Events) ->
     chain(Events, key()).
@@ -183,14 +203,18 @@ chain(Events, Key) ->
     chain(Events, Key, gakudan_audit_kura:genesis()).
 
 chain(Events, Key, Prev) ->
-    chain(Events, Key, Prev, 1, []).
+    Ids = [iolist_to_binary(io_lib:format("aud-~3..0b", [N])) || N <- lists:seq(1, length(Events))],
+    chain(Events, Key, Prev, Ids).
+
+chain(Events, Key, Prev, Ids) ->
+    chain(lists:zip(Events, Ids), Key, Prev, 1, []).
 
 chain([], _Key, _Prev, _N, Acc) ->
     lists:reverse(Acc);
-chain([Event | Rest], Key, Prev, N, Acc) ->
+chain([{Event, Id} | Rest], Key, Prev, N, Acc) ->
     Data = data(Event),
     Row0 = #{
-        id => iolist_to_binary(io_lib:format("aud-~3..0b", [N])),
+        id => Id,
         run_id => maps:get(run_id, Event),
         seq => N,
         type => atom_to_binary(maps:get(type, Event)),
