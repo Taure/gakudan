@@ -20,4 +20,4 @@ system_prompt() ->
 
 tools() -> [write_snippet_tool].
 
-model() -> ~"claude-sonnet-5-5".
+model() -> ~"claude-sonnet-4-6".

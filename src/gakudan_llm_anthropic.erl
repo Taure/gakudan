@@ -3,7 +3,7 @@
 Anthropic Messages API adapter.
 
 Reads the API key from `Opts` (`api_key => ~"sk-ant-..."`) or, if absent, from
-the `ANTHROPIC_API_KEY` env var. Defaults to model `claude-sonnet-5-5`,
+the `ANTHROPIC_API_KEY` env var. Defaults to model `claude-sonnet-4-6`,
 overridable per-request via the agent's `model/0` callback.
 
 Set `base_url => ~"https://..."` in `Opts` to route through an

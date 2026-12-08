@@ -30,7 +30,7 @@ init_per_suite(Config) ->
 
 req() ->
     #{
-        model => ~"claude-sonnet-5-5",
+        model => ~"claude-sonnet-4-6",
         system => ~"be helpful",
         tools => [],
         messages => [#{role => user, content => ~"hi"}]
