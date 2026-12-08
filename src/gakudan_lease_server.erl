@@ -51,7 +51,7 @@ do_claim(#{owner := OwnerId}) ->
             {ok, []} ->
                 ok;
             {ok, Snapshots} ->
-                Resumed = [ok || S <- Snapshots, resume_claimed(S) =:= ok],
+                Resumed = [ok || S <- Snapshots, guarded(S) =:= ok],
                 case Resumed of
                     [] ->
                         ok;
@@ -68,6 +68,21 @@ do_claim(#{owner := OwnerId}) ->
                 ?LOG_WARNING(#{event => gakudan_lease_claim_failed, reason => Reason})
         end
     end).
+
+%% One claimed snapshot that raises must not take the lease server down with
+%% the rest of the batch.
+guarded(Snapshot) ->
+    try
+        resume_claimed(Snapshot)
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(#{
+                event => gakudan_lease_resume_failed,
+                run_id => maps:get(run_id, Snapshot, undefined),
+                reason => {Class, Reason}
+            }),
+            error
+    end.
 
 resume_claimed(#{run_id := RunId, config := Config} = Snapshot) ->
     case gakudan_registry:lookup(RunId) of

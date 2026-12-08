@@ -13,6 +13,7 @@ it is safe to run without Docker. Connection is overridable via
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
+-export([ckpt_key/0]).
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2]).
 -export([
     ckpt_snapshot_round_trip/1,
@@ -21,6 +22,15 @@ it is safe to run without Docker. Connection is overridable via
     ckpt_delete_run/1,
     ckpt_step_round_trip/1,
     ckpt_tool_result_round_trip/1,
+    ckpt_requires_key/1,
+    ckpt_tampered_snapshot_refused/1,
+    ckpt_atom_bomb_not_decoded/1,
+    ckpt_moved_blob_refused/1,
+    ckpt_oversized_blob_refused/1,
+    ckpt_step_and_tool_result_tampered/1,
+    ckpt_legacy_refused_until_sealed/1,
+    resumer_skips_tampered_run/1,
+    lease_claim_skips_tampered_run/1,
     audit_record_and_list/1,
     audit_verify_intact_chain/1,
     audit_tamper_breaks_chain/1,
@@ -43,6 +53,15 @@ all() ->
         ckpt_delete_run,
         ckpt_step_round_trip,
         ckpt_tool_result_round_trip,
+        ckpt_requires_key,
+        ckpt_tampered_snapshot_refused,
+        ckpt_atom_bomb_not_decoded,
+        ckpt_moved_blob_refused,
+        ckpt_oversized_blob_refused,
+        ckpt_step_and_tool_result_tampered,
+        ckpt_legacy_refused_until_sealed,
+        resumer_skips_tampered_run,
+        lease_claim_skips_tampered_run,
         audit_record_and_list,
         audit_verify_intact_chain,
         audit_tamper_breaks_chain,
@@ -162,6 +181,154 @@ ckpt_tool_result_round_trip(_Config) ->
     ?assertEqual(~"tool-1", maps:get(tool_step_id, Loaded)),
     ?assertEqual(~"echo", maps:get(tool_name, Loaded)).
 
+ckpt_requires_key(_Config) ->
+    ?assertEqual(
+        {error, {bad_config, missing_key}},
+        gakudan_checkpointer_kura:init(#{repo => ?REPO})
+    ),
+    ?assertEqual(
+        {error, {bad_config, {bad_key, literal}}},
+        gakudan_checkpointer_kura:init(#{repo => ?REPO, key => ckpt_key()})
+    ),
+    ?assertEqual(
+        {error, {bad_config, {bad_key, unset}}},
+        gakudan_checkpointer_kura:init(#{repo => ?REPO, key => {env, "GAKUDAN_CKPT_KEY_UNSET"}})
+    ).
+
+ckpt_tampered_snapshot_refused(_Config) ->
+    H = checkpointer(),
+    RunId = ~"run-tamper",
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(RunId, running)),
+    #{config := Config} = Snap = snapshot(RunId, running),
+    Forged = Snap#{config => Config#{guardrails => []}},
+    ok = set_column(~"gakudan_runs", ~"data", term_to_binary(Forged), ~"run_id", RunId),
+    ?assertEqual({error, snapshot_tampered}, gakudan_checkpointer:load_snapshot(H, RunId)).
+
+ckpt_atom_bomb_not_decoded(_Config) ->
+    H = checkpointer(),
+    RunId = ~"run-bomb",
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(RunId, running)),
+    ok = set_column(~"gakudan_runs", ~"data", poison(20_000), ~"run_id", RunId),
+    {error, snapshot_tampered} = gakudan_checkpointer:load_snapshot(H, RunId),
+    Before = erlang:system_info(atom_count),
+    ?assertEqual({error, snapshot_tampered}, gakudan_checkpointer:load_snapshot(H, RunId)),
+    ?assertEqual(Before, erlang:system_info(atom_count)).
+
+ckpt_moved_blob_refused(_Config) ->
+    H = checkpointer(),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"run-a", running)),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"run-b", idle)),
+    #{command := update} = kura_db:query(
+        ?REPO,
+        ~"""
+        UPDATE gakudan_runs SET data = a.data, mac = a.mac
+        FROM gakudan_runs a WHERE a.run_id = 'run-a' AND gakudan_runs.run_id = 'run-b'
+        """,
+        []
+    ),
+    ?assertMatch({ok, _}, gakudan_checkpointer:load_snapshot(H, ~"run-a")),
+    ?assertEqual({error, snapshot_tampered}, gakudan_checkpointer:load_snapshot(H, ~"run-b")).
+
+ckpt_oversized_blob_refused(_Config) ->
+    H = checkpointer(#{max_bytes => 4096}),
+    RunId = ~"run-big",
+    Big = (snapshot(RunId, running))#{kv => #{pad => binary:copy(~"x", 8192)}},
+    ?assertMatch({error, {snapshot_too_large, _}}, gakudan_checkpointer:save_snapshot(H, Big)),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(RunId, running)),
+    ok = set_column(~"gakudan_runs", ~"data", binary:copy(~"x", 8192), ~"run_id", RunId),
+    ?assertEqual({error, snapshot_tampered}, gakudan_checkpointer:load_snapshot(H, RunId)).
+
+ckpt_step_and_tool_result_tampered(_Config) ->
+    H = checkpointer(),
+    RunId = ~"run-records",
+    ok = gakudan_checkpointer:save_step(H, step(RunId, ~"s-1")),
+    ok = gakudan_checkpointer:save_tool_result(H, tool_result(RunId, ~"t-1")),
+    ?assertMatch({ok, _}, gakudan_checkpointer:load_step(H, RunId, ~"s-1")),
+    ?assertMatch({ok, _}, gakudan_checkpointer:load_tool_result(H, RunId, ~"t-1")),
+    ?assertEqual({error, step_tampered}, gakudan_checkpointer:load_step(H, ~"other", ~"s-1")),
+    Forged = term_to_binary((tool_result(RunId, ~"t-1"))#{output => ~"forged"}),
+    ok = set_column(~"gakudan_tool_results", ~"data", Forged, ~"tool_step_id", ~"t-1"),
+    ?assertEqual(
+        {error, tool_result_tampered}, gakudan_checkpointer:load_tool_result(H, RunId, ~"t-1")
+    ),
+    ok = set_column(
+        ~"gakudan_steps", ~"data", term_to_binary(step(RunId, ~"s-2")), ~"step_id", ~"s-1"
+    ),
+    ?assertEqual({error, step_tampered}, gakudan_checkpointer:load_step(H, RunId, ~"s-1")).
+
+ckpt_legacy_refused_until_sealed(_Config) ->
+    H = checkpointer(),
+    {gakudan_checkpointer_kura, State} = H,
+    RunId = ~"run-legacy",
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(RunId, running)),
+    ok = gakudan_checkpointer:save_step(H, step(RunId, ~"s-1")),
+    ok = gakudan_checkpointer:save_tool_result(H, tool_result(RunId, ~"t-1")),
+    [
+        #{command := update} = kura_db:query(?REPO, <<"UPDATE ", T/binary, " SET mac = NULL">>, [])
+     || T <- [~"gakudan_runs", ~"gakudan_steps", ~"gakudan_tool_results"]
+    ],
+    ?assertEqual({error, snapshot_unauthenticated}, gakudan_checkpointer:load_snapshot(H, RunId)),
+    ?assertEqual({error, step_unauthenticated}, gakudan_checkpointer:load_step(H, RunId, ~"s-1")),
+    ?assertEqual(
+        {ok, #{snapshot => 1, step => 1, tool_result => 1, skipped => []}},
+        gakudan_checkpointer_kura:seal_legacy(State)
+    ),
+    ?assertMatch({ok, #{run_id := RunId}}, gakudan_checkpointer:load_snapshot(H, RunId)),
+    ?assertMatch({ok, _}, gakudan_checkpointer:load_step(H, RunId, ~"s-1")),
+    ?assertMatch({ok, _}, gakudan_checkpointer:load_tool_result(H, RunId, ~"t-1")),
+    ?assertEqual(
+        {ok, #{snapshot => 0, step => 0, tool_result => 0, skipped => []}},
+        gakudan_checkpointer_kura:seal_legacy(State)
+    ).
+
+resumer_skips_tampered_run(_Config) ->
+    H = checkpointer(),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"run-good", running)),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"run-bad", running)),
+    ok = set_column(~"gakudan_runs", ~"data", poison(100), ~"run_id", ~"run-bad"),
+    application:set_env(gakudan, default_checkpointer, {gakudan_checkpointer_kura, ckpt_opts()}),
+    Self = self(),
+    Ref = make_ref(),
+    telemetry:attach_many(
+        {?MODULE, Ref},
+        [[gakudan, resume, succeeded], [gakudan, resume, failed]],
+        fun(Event, _M, Meta, _C) -> Self ! {resume, lists:last(Event), Meta} end,
+        undefined
+    ),
+    try
+        {ok, _} = application:ensure_all_started(gakudan),
+        Seen = [
+            receive
+                {resume, Outcome, #{run_id := Id} = Meta} ->
+                    {Id, Outcome, maps:get(reason, Meta, none)}
+            after 5000 -> ct:fail(resumer_silent)
+            end
+         || _ <- [1, 2]
+        ],
+        ?assertEqual(
+            [{~"run-bad", failed, snapshot_tampered}, {~"run-good", succeeded, none}],
+            lists:sort(Seen)
+        ),
+        ?assert(is_pid(whereis(gakudan_runs_resumer))),
+        ?assertMatch({error, not_found}, gakudan_registry:lookup(~"run-bad"))
+    after
+        telemetry:detach({?MODULE, Ref})
+    end.
+
+lease_claim_skips_tampered_run(_Config) ->
+    H = checkpointer(),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"L-good", idle)),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"L-bad", idle)),
+    ok = set_column(~"gakudan_runs", ~"mac", binary:copy(~"0", 64), ~"run_id", ~"L-bad"),
+    {ok, Claimed} = gakudan_checkpointer:claim_runs(H, ~"node-a", #{
+        lease_ttl_ms => 60000, limit => 10
+    }),
+    ?assertEqual([~"L-good"], [maps:get(run_id, S) || S <- Claimed]),
+    #{rows := [#{owner_id := Owner}]} = kura_db:query(
+        ?REPO, ~"SELECT owner_id FROM gakudan_runs WHERE run_id = 'L-bad'", []
+    ),
+    ?assertEqual(null, Owner).
+
 %%----------------------------------------------------------------------
 %% Audit (gakudan_audit_kura) - hash-chained, tamper-evident
 %%----------------------------------------------------------------------
@@ -210,7 +377,7 @@ resumer_respawns_active_run(_Config) ->
     H = checkpointer(),
     ok = gakudan_checkpointer:save_snapshot(H, snapshot(RunId, running)),
     application:set_env(
-        gakudan, default_checkpointer, {gakudan_checkpointer_kura, #{repo => ?REPO}}
+        gakudan, default_checkpointer, {gakudan_checkpointer_kura, ckpt_opts()}
     ),
     Self = self(),
     Ref = make_ref(),
@@ -324,8 +491,58 @@ lease_owned_insert(_Config) ->
 %%----------------------------------------------------------------------
 
 checkpointer() ->
-    {ok, H} = gakudan_checkpointer:init(gakudan_checkpointer_kura, #{repo => ?REPO}),
+    checkpointer(#{}).
+
+checkpointer(Extra) ->
+    {ok, H} = gakudan_checkpointer:init(gakudan_checkpointer_kura, maps:merge(ckpt_opts(), Extra)),
     H.
+
+ckpt_opts() ->
+    #{repo => ?REPO, key => {?MODULE, ckpt_key}}.
+
+ckpt_key() -> binary:copy(~"c", 32).
+
+step(RunId, StepId) ->
+    #{
+        run_id => RunId,
+        step_id => StepId,
+        agent_id => agent_a,
+        turn => 1,
+        request => #{messages => []},
+        response => #{content => []},
+        usage => #{input_tokens => 1, output_tokens => 1},
+        inserted_at => erlang:system_time(millisecond)
+    }.
+
+tool_result(RunId, ToolStepId) ->
+    #{
+        run_id => RunId,
+        tool_step_id => ToolStepId,
+        agent_id => agent_a,
+        turn => 1,
+        tool_name => ~"echo",
+        output => ~"ok",
+        inserted_at => erlang:system_time(millisecond)
+    }.
+
+set_column(Table, Column, Value, Where, Id) ->
+    SQL = iolist_to_binary([
+        ~"UPDATE ", Table, ~" SET ", Column, ~" = $1 WHERE ", Where, ~" = $2"
+    ]),
+    #{command := update} = kura_db:query(?REPO, SQL, [Value, Id]),
+    ok.
+
+poison(N) ->
+    Atoms = [
+        begin
+            Name = iolist_to_binary(
+                io_lib:format("gakudan_ckpt_poison_~b_~b", [I, rand:uniform(1 bsl 40)])
+            ),
+            <<118, (byte_size(Name)):16, Name/binary>>
+        end
+     || I <- lists:seq(1, N)
+    ],
+    iolist_to_binary([<<131, 116, 1:32, 100, 0, 1, $k, 108, N:32>>, Atoms, <<106>>]).
 
 snapshot(RunId, Status) ->
     #{
