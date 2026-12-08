@@ -58,11 +58,16 @@ audit => {gakudan_audit_kura, #{repo => my_repo, key => {my_secrets, audit_key}}
 ```
 
 `{env, Name}` reads an OS environment variable; `{Mod, Fun}` calls a
-zero-arity function, so a host can read a KMS, a file or `persistent_term`. A
-literal binary is refused: the audit spec is part of the run config, which is
+zero-arity function, so a host can read a KMS, a file or `persistent_term`.
+An `{env, Name}` with a name the OS refuses is `{bad_key, bad_ref}`, not a
+raise. A literal binary is refused: the audit spec is part of the run config, which is
 held in the run's state and written into its checkpoint snapshot, so a literal
 key would land in the database it is meant to be kept from and in any crash
-report. The key must be at least 32 bytes.
+report. The key must be at least 32 bytes; the docs generate it with
+`openssl rand -base64 48`.
+
+One key per deployment. The MAC binds the run, not the database, so rows
+copied between two deployments that share a key verify in both.
 
 ### No key, no sink
 
@@ -88,20 +93,36 @@ that sees what the previous writer committed, and inserts `seq = head + 1`.
 The unique index catches the cases the lock cannot (two first writes racing,
 before there is a row to lock): the loser's transaction is rolled back and
 retried against the new head, up to ten times, then fails with
-`{error, chain_contended}` into the caller's `on_error` policy.
+`{error, chain_contended}` into the caller's `on_error` policy. kura reports
+that violation as `{run_id, "has already been taken"}`, after the index's
+first column; that error and no other is retried.
+
+Before appending, the writer recomputes the head row's MAC. A head that does
+not authenticate fails the write with `{error, chain_head_tampered}`, so the
+`on_error` policy sees it instead of the sink extending a forged chain. A run
+whose only rows predate the key chains off the last of them, which cannot be
+authenticated.
 
 `verify/2` and `list/2` read rows in `seq` order. The id is unchanged and no
 longer carries ordering.
 
-### `verify/2` never decodes
+### `verify/2` never decodes, and reads in bounded pages
 
-The MAC is over the stored bytes, so verification is hashing. `list/2` still
-has to decode to return events; it refuses a blob that is compressed or over
-1 MiB, decodes with `binary_to_term/2` `[safe]`, and fails with
+The MAC is over the stored bytes, so verification is hashing. Rows are read in
+pages of 64, keyset-paged on `(seq, id)`, and the blob is selected as
+`CASE WHEN length(data) <= 1048576 THEN data END`: a blob over 1 MiB comes
+back null and its row counts as tampered, so a page never holds more than
+64 MiB of event data however the table was edited. `length/1` counts bytes on
+a Postgres `bytea` and a SQLite blob. A read that raises returns
+`{error, {read_failed, Class}}`.
+
+`list/2` walks the same pages, verifies the chain, and decodes only when every
+row passed; otherwise it returns `{error, {tampered, Ids}}`. Decoding refuses a
+compressed blob, uses `binary_to_term/2` `[safe]`, and fails with
 `{error, {undecodable, Id}}` rather than create atoms. `record/2` refuses an
-event over the same 1 MiB with `{error, {event_too_large, Size}}`, so the sink
-cannot write what it will not read. Events are stored with
-`term_to_binary/2` `[deterministic]`.
+event over 1 MiB with `{error, {event_too_large, Size}}`, so the sink cannot
+write what it will not read. Events are stored with `term_to_binary/2`
+`[deterministic]`.
 
 JSON was considered for `data` and rejected: event details carry arbitrary
 terms (guardrail reasons, resume origins), so a JSON encoding would either
@@ -109,20 +130,67 @@ lose them or need a term-to-JSON scheme of its own, and `list/2` would no
 longer return the events that were recorded. With the MAC over raw bytes the
 encoding is no longer on the verification path at all.
 
+### The chain proves content and order, not completeness
+
+`verify/2` returns:
+
+- `{ok, #{rows := N, head := RowHash}}` - every row is keyed and intact;
+- `{tampered, Ids}` - rows whose content hash, link or MAC fail, whose blob
+  is over 1 MiB, or that have no `seq`;
+- `{unverifiable, Ids}` - only with `verify/3` and `#{legacy => allow}`;
+- `{error, not_found}` - the run has no rows.
+
+A chain cannot show what is missing from it. Three things leave a chain that
+verifies:
+
+- deleting rows from the live head of a run, or the whole run;
+- an event that was never written because the sink failed under
+  `on_error => log`;
+- a run with no rows at all, which verifies as `not_found` whether it never
+  audited anything or everything was deleted.
+
+The remedy is an anchor outside the database: the host records each run's
+row count and head `row_hash` somewhere the database's writers cannot reach
+and compares it with what `verify/2` returns. To make that cheap, every append
+emits
+
+```
+[gakudan, audit, appended]
+  measurements: #{seq := pos_integer()}
+  metadata:     #{run_id := binary(), row_hash := binary()}
+```
+
+after the transaction commits ([ADR 0001](0001-telemetry-events.md)). The key
+never appears in it. `fail_closed` removes the second case for hosts that
+need it.
+
 ### Rows from before the key
 
-Existing rows have `seq` null. They cannot be authenticated, and checking
-their old SHA-256 would mean decoding them. `verify/2` therefore returns:
+Existing rows have `seq` null, and so does a row whose `seq` a key-less
+attacker cleared. If `verify/2` treated null `seq` as merely
+`unverifiable`, that attacker could rewrite a post-upgrade run, null every
+`seq`, and get the same answer an honest pre-upgrade run gets. So by default
+**a row without `seq` is tampered**.
 
-- `ok` - every row is keyed and intact;
-- `{tampered, Ids}` - keyed rows whose content hash, link or MAC fail;
-- `{unverifiable, Ids}` - rows without `seq`, when no keyed row is tampered.
+The upgrade path is trust on first use. After deploying the key, the operator
+runs `gakudan_audit_kura:seal_legacy(State, RunId)` once for each run that has
+rows. In one transaction, under the same first-row lock writers take, it
+assigns `seq` 1..N in id order and computes each row's `event_hash`, link and
+MAC over the stored bytes, so later edits are detected. It returns
+`{ok, N}`, `{error, already_keyed}` when the run has keyed rows,
+`{error, not_found}`, or `{error, {unsealable, Id}}` for a blob over 1 MiB.
+Sealing vouches for whatever the rows hold at that moment.
 
-`unverifiable` is never a pass. A run that is in flight across the upgrade
-keeps chaining: its first keyed row links to the last legacy row's
-`row_hash`, so later keyed rows still verify. A run that started after the
-upgrade has no legacy rows; for it, `unverifiable` means someone cleared
-`seq` and should be read as tampering.
+A run that wrote keyed rows before being sealed (one that was in flight when
+the key was deployed) cannot be sealed: renumbering would rewrite keyed
+evidence. Its first keyed row links to the last legacy row's `row_hash`, so
+`verify/3` with `#{legacy => allow}` returns `{unverifiable, LegacyIds}` with
+every keyed row checked, and `list/3` with the same option decodes the
+legacy rows unauthenticated. That opt-in is explicit per call: nothing in the
+sink's configuration turns it on for every caller.
+
+The writer does not seal on its own. If it sealed a run whose rows all lack
+`seq`, the attacker above would get their rewrite keyed for them.
 
 ## Consequences
 
@@ -132,17 +200,28 @@ upgrade has no legacy rows; for it, `unverifiable` means someone cleared
   is detected (#68).
 - Same-millisecond and concurrent fanout events verify clean; concurrent
   writers serialise instead of forking (#69).
-- No database content reaches `binary_to_term` on the verification path, and
-  the read path cannot create atoms (#70).
+- No database content reaches `binary_to_term` on the verification path, the
+  read path cannot create atoms, and an inflated row cannot exhaust memory
+  (#70).
+- Clearing `seq` is detected, and a forged head stops the writer.
 
 **Negative.**
 
-- Breaking for every `gakudan_audit_kura` user: a key is now required, and
-  `verify/2` has a new `unverifiable` result.
-- The tail is still unanchored: deleting the last rows of a run, or a whole
-  run, is not detected, and a holder of the key can append. An external
-  record of each run's length and last `row_hash` closes that and is left to
-  the host.
+- Breaking for every `gakudan_audit_kura` user: a key is now required,
+  `verify/2` returns a summary on success and `not_found` for an empty run,
+  `list/2` fails on a tampered run, and existing runs must be sealed.
+- The chain does not prove completeness: deletes at the live head, failed
+  writes under `on_error => log` and empty runs all verify. A holder of the
+  key can append. An external anchor of each run's row count and head
+  `row_hash`, fed by `[gakudan, audit, appended]` or `verify/2`, closes that
+  and is left to the host.
+- Sealing is trust on first use: an edit made to a legacy row before it is
+  sealed is not detected afterwards.
+- The run snapshot in `gakudan_runs` is decoded and trusted at resume; until it
+  is authenticated, a writer of that table can disable guardrails and redirect
+  the audit sink, so the chain's guarantee assumes the checkpoint tables are
+  not writable by the same adversary. Authenticating the snapshots is the
+  follow-up ADR 0027 (authenticated run snapshots).
 - The key is a new secret to manage, and losing it makes every chain
   unverifiable.
 - `list/2` fails on an event naming an atom the reading node does not have.
