@@ -165,6 +165,15 @@ default covers `type`/`required`/`properties`/`items`/`enum`. See
 [ADR 0016](docs/adr/0016-llm-request-options.md) and
 [ADR 0017](docs/adr/0017-structured-output-validation.md).
 
+Claude 5 models (`claude-sonnet-5-5` and the rest of the 5 family) differ:
+`response_format` goes out as `output_config.format` and the object comes
+back as JSON text; `tool_choice => any` or `{tool, Name}` returns
+`{error, {unsupported, {tool_choice, Choice}}}` without calling the API,
+because these models reject forced tool use; `temperature` is dropped with a
+warning. A JSON-outputs schema must set `additionalProperties => false` on
+every object. `thinking` blocks in a response are kept and sent back
+unchanged. See [ADR 0028](docs/adr/0028-claude-5-models.md).
+
 ## Resilience: fallback and retry
 
 Resilience is composable LLM backends - no core changes. Wrap your backend
