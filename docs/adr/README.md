@@ -43,3 +43,4 @@ with a new one.
 | [0022](0022-loop-and-auto-routers.md) | Loop and auto (LLM-select) routers |
 | [0023](0023-run-leasing.md) | Run leasing for horizontal scale-out |
 | [0024](0024-openai-compatible-backend.md) | OpenAI-compatible backend |
+| [0025](0025-keyed-audit-chain.md) | Keyed audit chain |
