@@ -27,14 +27,8 @@ Resolve a key reference. Errors are `{bad_key, Reason}` with `Reason` one of
 `{unavailable, Class}` when the callback raised.
 """.
 -spec resolve(term()) -> {ok, binary()} | {error, {bad_key, term()}}.
-resolve({env, Var}) when is_binary(Var) ->
-    resolve({env, binary_to_list(Var)});
-resolve({env, Var}) when is_list(Var) ->
-    Chars = [C || C <- Var, is_integer(C)],
-    case Chars =:= Var of
-        true -> name(Chars);
-        false -> {error, {bad_key, bad_ref}}
-    end;
+resolve({env, Var}) when is_binary(Var); is_list(Var) ->
+    name(Var);
 resolve({Mod, Fun}) when is_atom(Mod), is_atom(Fun) ->
     try Mod:Fun() of
         Key -> check(Key)
@@ -46,8 +40,8 @@ resolve(Key) when is_binary(Key) ->
 resolve(_) ->
     {error, {bad_key, bad_ref}}.
 
-name(Chars) ->
-    try unicode:characters_to_list(Chars) of
+name(Var) ->
+    try unicode:characters_to_list(Var) of
         Name when is_list(Name) -> getenv(Name);
         _ -> {error, {bad_key, bad_ref}}
     catch

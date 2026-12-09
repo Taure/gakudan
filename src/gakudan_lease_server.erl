@@ -85,19 +85,30 @@ guarded(Snapshot) ->
     end.
 
 resume_claimed(#{run_id := RunId, config := Config} = Snapshot) ->
-    case gakudan_registry:lookup(RunId) of
+    maybe
+        {error, not_found} ?= gakudan_registry:lookup(RunId),
+        ok ?= gakudan_checkpointer:resumable(Snapshot),
+        {ok, _Sup, _RunId} ?= gakudan_runs_sup:resume_run(Config, Snapshot),
+        telemetry:execute(
+            [gakudan, resume, succeeded],
+            #{system_time => erlang:system_time()},
+            #{
+                run_id => RunId,
+                turn => maps:get(turn, Snapshot, undefined),
+                last_step => maps:get(last_step, Snapshot, undefined)
+            }
+        )
+    else
         {ok, _} ->
             already_running;
-        {error, not_found} ->
-            case gakudan_runs_sup:resume_run(Config, Snapshot) of
-                {ok, _Sup, _RunId} ->
-                    ok;
-                {error, Reason} ->
-                    ?LOG_WARNING(#{
-                        event => gakudan_lease_resume_failed, run_id => RunId, reason => Reason
-                    }),
-                    error
-            end
+        {error, Reason} ->
+            ?LOG_WARNING(#{event => gakudan_lease_resume_failed, run_id => RunId, reason => Reason}),
+            telemetry:execute(
+                [gakudan, resume, failed],
+                #{system_time => erlang:system_time()},
+                #{run_id => RunId, reason => Reason}
+            ),
+            error
     end.
 
 do_renew(#{owner := OwnerId}) ->

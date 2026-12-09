@@ -109,6 +109,18 @@ returns `{error, chain_head_tampered}` to the sink's `on_error` policy.
 - Measurements: `#{}`
 - Metadata: `#{run_id, reason := chain_head_tampered}`
 
+#### `[gakudan, resume, attempted | succeeded | failed]`
+
+`telemetry:execute/3`, from the boot resumer (ADR 0004) and, for
+`succeeded` and `failed`, from the lease server when it resumes a claimed
+run (ADR 0023).
+
+- Measurements: `#{system_time := integer()}` (native units)
+- Metadata: `#{run_id}`; `succeeded` adds `turn := non_neg_integer()` and
+  `last_step := non_neg_integer()` from the resumed snapshot, so a run that
+  resumes behind where it was is visible (ADR 0027); `failed` adds
+  `reason := term()`.
+
 ### Stability
 
 The event names, the keys present in measurements, and the keys present in

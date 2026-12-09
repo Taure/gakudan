@@ -34,6 +34,7 @@ Two collections live in this contract:
     claim_runs/3,
     renew_leases/4,
     release_run/3,
+    resumable/1,
     redact_config/1,
     redact_opts/1,
     redact_nested/1
@@ -239,6 +240,16 @@ save_step({Mod, State}, Step) ->
             {Result, #{bytes => Bytes}, stop_meta(StartMeta, Result)}
         end
     ).
+
+-doc """
+Whether a loaded snapshot may be resumed. A `completed` or `{error, _}`
+snapshot is refused with `{error, snapshot_terminal}`: putting back an
+older verified snapshot of a finished run must not restart it (ADR 0027).
+""".
+-spec resumable(run_snapshot()) -> ok | {error, snapshot_terminal}.
+resumable(#{status := completed}) -> {error, snapshot_terminal};
+resumable(#{status := {error, _}}) -> {error, snapshot_terminal};
+resumable(#{status := _}) -> ok.
 
 -doc "Look up a step record by (run_id, step_id). Telemetry-wrapped.".
 -spec load_step({module(), state()}, gakudan:run_id(), binary()) ->
