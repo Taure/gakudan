@@ -28,7 +28,8 @@
     unresolved_reference_fails_call/1,
     supervised_crash_leaks_no_secret/1,
     error_payloads_are_bounded/1,
-    errors_redact_secrets/1
+    errors_redact_secrets/1,
+    form_encoded_secret_redacted/1
 ]).
 
 all() ->
@@ -56,7 +57,8 @@ all() ->
         unresolved_reference_fails_call,
         supervised_crash_leaks_no_secret,
         error_payloads_are_bounded,
-        errors_redact_secrets
+        errors_redact_secrets,
+        form_encoded_secret_redacted
     ].
 
 init_per_testcase(_Name, Config) ->
@@ -598,6 +600,38 @@ errors_redact_secrets(_Config) ->
         }),
     Clean(TBody),
     mcp_stub_server:stop(Token).
+
+form_encoded_secret_redacted(_Config) ->
+    process_flag(trap_exit, true),
+    Secret = ~"s3cr3t+Az/09==~",
+    Encoded = ~"s3cr3t%2BAz%2F09%3D%3D%7E",
+    Default = default_handler(),
+    {ok, Server} = mcp_stub_server:start(fun
+        (#{~"method" := _} = Req, _Raw) -> Default(Req);
+        (_, Raw) -> {401, Raw}
+    end),
+    Url = stub_url(Server),
+    Self = self(),
+    Logs = capture_logs(fun() ->
+        Self !
+            {result,
+                gakudan_mcp_client:start_link(#{
+                    base_url => Url,
+                    auth =>
+                        {oauth2, #{token_url => Url, client_id => ~"c", client_secret => Secret}}
+                })}
+    end),
+    Result =
+        receive
+            {result, R} -> R
+        after 0 -> ct:fail(no_result)
+        end,
+    {error, {handshake_failed, {oauth_token_failed, {token_http_error, 401, Body}}}} = Result,
+    ?assertNotEqual(nomatch, binary:match(Body, ~"client_secret=[redacted]")),
+    ?assertNotEqual(nomatch, binary:match(Logs, ~"token_http_error")),
+    Text = iolist_to_binary([Logs, io_lib:format("~0p", [Result])]),
+    [?assertEqual(nomatch, binary:match(Text, Form)) || Form <- [Secret, Encoded]],
+    mcp_stub_server:stop(Server).
 
 %% --- helpers ---
 

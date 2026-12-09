@@ -12,7 +12,7 @@
 
 -record(state, {
     listen_socket :: gen_tcp:socket(),
-    handler :: fun((map()) -> term()),
+    handler :: fun((map()) -> term()) | fun((map(), binary()) -> term()),
     calls = [] :: [map()]
 }).
 
@@ -101,7 +101,7 @@ handle_one(Socket, State) ->
                 headers => Headers,
                 body => BodyJson
             },
-            Response = invoke_handler(State#state.handler, BodyJson),
+            Response = invoke_handler(State#state.handler, BodyJson, Body),
             send_response(Socket, Response),
             State#state{calls = [Call | State#state.calls]};
         {error, _} ->
@@ -115,8 +115,13 @@ safe_decode(B) ->
         _:_ -> #{}
     end.
 
-invoke_handler(H, Body) ->
-    try H(Body) of
+invoke_handler(H, Json, Raw) when is_function(H, 2) ->
+    respond(fun() -> H(Json, Raw) end);
+invoke_handler(H, Json, _Raw) ->
+    respond(fun() -> H(Json) end).
+
+respond(Call) ->
+    try Call() of
         Map when is_map(Map) -> {200, json:encode(Map)};
         {Map, _Hdrs} when is_map(Map) -> {200, json:encode(Map)};
         {Status, IoData} when is_integer(Status) -> {Status, IoData}

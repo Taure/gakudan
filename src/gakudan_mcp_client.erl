@@ -31,8 +31,8 @@ shape comes back as `{error, {rpc_invalid, Type}}`, `Type` being the JSON
 type of the offending value, instead of crashing the client. Server text in
 errors (`{http_error, Code, Body}`, `{token_http_error, Code, Body}` and the
 `rpc_error` message) has every occurrence of the secret sent with the request
-(bearer token, access token or client secret) replaced by `[redacted]`, then
-is cut to 512 bytes. See
+(bearer token, access token, or client secret both raw and form-encoded)
+replaced by `[redacted]`, then is cut to 512 bytes. See
 [ADR 0006](docs/adr/0006-mcp-client.md) and
 [ADR 0015](docs/adr/0015-mcp-oauth.md).
 """.
@@ -293,8 +293,11 @@ json_type(_) -> other.
 
 %% A server that echoes the request (Authorization header, form body) would
 %% otherwise hand the secret back to the caller inside the error.
-bounded(Text, Secret) when is_binary(Text), is_binary(Secret), Secret =/= <<>> ->
-    truncate(binary:replace(Text, Secret, ~"[redacted]", [global]));
+bounded(Text, Secrets) when is_binary(Text) ->
+    case [S || S <- Secrets, is_binary(S), S =/= <<>>] of
+        [] -> truncate(Text);
+        Patterns -> truncate(binary:replace(Text, Patterns, ~"[redacted]", [global]))
+    end;
 bounded(Text, _) ->
     truncate(Text).
 
@@ -330,7 +333,7 @@ json_rpc_call(Method, Params, State) ->
 interpret_response(Json, Token, State) when is_map(Json) ->
     case maps:find(~"error", Json) of
         {ok, ErrObj} ->
-            {error, {rpc_error, mcp_error_code(ErrObj), mcp_error_message(ErrObj, Token)}};
+            {error, {rpc_error, mcp_error_code(ErrObj), mcp_error_message(ErrObj, [Token])}};
         error ->
             case maps:find(~"result", Json) of
                 {ok, Result} -> {ok, Result, State};
@@ -343,7 +346,7 @@ interpret_response(Json, _Token, _State) ->
 mcp_error_code(#{~"code" := C}) when is_integer(C) -> C;
 mcp_error_code(_) -> 0.
 
-mcp_error_message(#{~"message" := M}, Token) -> bounded(M, Token);
+mcp_error_message(#{~"message" := M}, Secrets) -> bounded(M, Secrets);
 mcp_error_message(_, _) -> ~"".
 
 http_post(State, BodyMap) ->
@@ -359,7 +362,7 @@ http_post(State, BodyMap, RetryOn401) ->
                             %% Token may have been revoked early: refetch once.
                             http_post(State1#state{token_cache = undefined}, BodyMap, false);
                         _ ->
-                            {error, {http_error, 401, bounded(RespBody, Token)}, State1}
+                            {error, {http_error, 401, bounded(RespBody, [Token])}, State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} when Code >= 200, Code < 300 ->
                     case decode_body(RespBody) of
@@ -367,7 +370,7 @@ http_post(State, BodyMap, RetryOn401) ->
                         {error, Reason} -> {error, Reason, State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} ->
-                    {error, {http_error, Code, bounded(RespBody, Token)}, State1};
+                    {error, {http_error, Code, bounded(RespBody, [Token])}, State1};
                 {error, Reason} ->
                     {error, Reason, State1}
             end;
@@ -438,11 +441,12 @@ fetch_token(#{client_secret := Ref} = Cfg, Timeout) ->
     end.
 
 fetch_token(#{token_url := Url, client_id := Id} = Cfg, Secret, Timeout) ->
+    SecretParam = {"client_secret", binary_to_list(Secret)},
     Params =
         [
             {"grant_type", "client_credentials"},
             {"client_id", binary_to_list(Id)},
-            {"client_secret", binary_to_list(Secret)}
+            SecretParam
         ] ++ scope_param(maps:get(scope, Cfg, undefined)),
     Form = uri_string:compose_query(Params),
     Request =
@@ -456,10 +460,22 @@ fetch_token(#{token_url := Url, client_id := Id} = Cfg, Secret, Timeout) ->
         {ok, {{_, Code, _}, _Hdrs, Body}} when Code >= 200, Code < 300 ->
             parse_token(Body);
         {ok, {{_, Code, _}, _Hdrs, Body}} ->
-            {error, {token_http_error, Code, bounded(Body, Secret)}};
+            {error, {token_http_error, Code, bounded(Body, [Secret, form_value(SecretParam)])}};
         {error, Reason} ->
             {error, Reason}
     end.
+
+form_value({Key, _} = Param) ->
+    Prefix = length(Key) + 1,
+    case uri_string:compose_query([Param]) of
+        {error, _, _} -> <<>>;
+        Query -> after_prefix(unicode:characters_to_binary(Query), Prefix)
+    end.
+
+after_prefix(Bin, Prefix) when is_binary(Bin), byte_size(Bin) >= Prefix ->
+    binary:part(Bin, Prefix, byte_size(Bin) - Prefix);
+after_prefix(_, _) ->
+    <<>>.
 
 scope_param(undefined) -> [];
 scope_param(Scope) when is_binary(Scope) -> [{"scope", binary_to_list(Scope)}].
