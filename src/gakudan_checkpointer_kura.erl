@@ -40,16 +40,39 @@ usable key.
 A MAC does not stop an older verified snapshot of the same run being put
 back. A snapshot load also fails with `{error, snapshot_status_mismatch}`
 when the blob's status differs from the row's `status` column, and with
-`{error, snapshot_rolled_back}` when a verified step record of the run is
-later than the snapshot can account for.
+`{error, snapshot_rolled_back}` when one of the run's latest 64 step records
+verifies and its turn, read from the verified blob, is later than the
+snapshot can account for. That catches an accidental rollback and edited
+columns; it does not stop a writer of the database who also deletes the
+step rows.
 
-`claim_runs/3` only considers rows with a MAC. A claimed row that fails
-verification is quarantined: its owner becomes `!unverified` with a lease
-that never expires, so no node claims it again, and `data` and `mac` are
-left as evidence.
+## Claims
 
-Rows written before the key: seal them with `seal_legacy/2` during the
-upgrade. See [ADR 0027](docs/adr/0027-authenticated-snapshots.md).
+`claim_runs/3` first selects candidate run ids with the size of their blob,
+oldest first, without reading any blob. Each candidate is then taken in its
+own short transaction: the row is locked (`FOR UPDATE SKIP LOCKED`), and a
+blob over `max_bytes` is refused unread; otherwise it is read and verified.
+A valid snapshot is leased to the caller. A refused one is leased for the
+same TTL to the owner `!refused`, with `data` and `mac` untouched, so it
+drops out of the next claims and is retried once the lease expires: an edit
+that is undone, or a node that gets the right key, heals on its own. Each
+refusal emits `[gakudan, claim, refused]` with the run id and the reason.
+
+A call reads at most `claim_max_bytes` of blobs (default 64 MiB) and stops
+taking new candidates after `claim_max_ms` (default 5000 ms); both are
+options to `init/1`.
+
+The row stores `key_id`, a fingerprint of the key that wrote it
+(`gakudan_key:key_id/1`). A claim skips rows written under another key
+without refusing them, so a node deployed with the wrong key leaves good
+runs to the nodes that can verify them; it logs once at warning when it
+sees one.
+
+## Upgrading
+
+Rows written before the key: take `inventory/2` of the runs before deploying
+the key, then seal them with `seal_legacy/2`. See
+[ADR 0027](docs/adr/0027-authenticated-snapshots.md).
 """.
 
 -behaviour(gakudan_checkpointer).
@@ -69,27 +92,43 @@ upgrade. See [ADR 0027](docs/adr/0027-authenticated-snapshots.md).
     claim_runs/3,
     renew_leases/4,
     release_run/3,
+    inventory/2,
     seal_legacy/2
 ]).
 
 -export_type([state/0]).
 
--type state() :: #{repo := module(), key := gakudan_key:ref(), max_bytes := pos_integer()}.
+-type state() :: #{
+    repo := module(),
+    key := gakudan_key:ref(),
+    max_bytes := pos_integer(),
+    claim_max_bytes := pos_integer(),
+    claim_max_ms := pos_integer()
+}.
 -type kind() :: snapshot | step | tool_result.
+-type inventory() :: #{gakudan:run_id() => binary()}.
+
+-export_type([inventory/0]).
 
 -define(MAX_BYTES, 8388608).
+-define(CLAIM_MAX_BYTES, 67108864).
+-define(CLAIM_MAX_MS, 5000).
 -define(PAGE, 64).
--define(QUARANTINE_OWNER, ~"!unverified").
--define(QUARANTINE_UNTIL, {{9999, 12, 31}, {23, 59, 59}}).
+-define(REFUSED_OWNER, ~"!refused").
 -define(ACTIVE, [~"running", ~"idle", ~"awaiting_human"]).
 
 -spec init(map()) -> {ok, state()} | {error, term()}.
 init(#{repo := Repo, key := Ref} = Opts) when is_atom(Repo) ->
-    case {gakudan_key:resolve(Ref), maps:get(max_bytes, Opts, ?MAX_BYTES)} of
-        {{ok, _}, Max} when is_integer(Max), Max > 0 ->
-            {ok, #{repo => Repo, key => Ref, max_bytes => Max}};
-        {{ok, _}, Max} ->
-            {error, {bad_config, {bad_max_bytes, Max}}};
+    Limits = [
+        {max_bytes, maps:get(max_bytes, Opts, ?MAX_BYTES)},
+        {claim_max_bytes, maps:get(claim_max_bytes, Opts, ?CLAIM_MAX_BYTES)},
+        {claim_max_ms, maps:get(claim_max_ms, Opts, ?CLAIM_MAX_MS)}
+    ],
+    case {gakudan_key:resolve(Ref), [{K, V} || {K, V} <- Limits, not pos_int(V)]} of
+        {{ok, _}, []} ->
+            {ok, maps:merge(#{repo => Repo, key => Ref}, maps:from_list(Limits))};
+        {{ok, _}, [{K, V} | _]} ->
+            {error, {bad_config, {bad_limit(K), V}}};
         {{error, Reason}, _} ->
             {error, {bad_config, Reason}}
     end;
@@ -97,6 +136,12 @@ init(#{repo := Repo}) when is_atom(Repo) ->
     {error, {bad_config, missing_key}};
 init(_) ->
     {error, {bad_config, missing_repo}}.
+
+pos_int(V) -> is_integer(V) andalso V > 0.
+
+bad_limit(max_bytes) -> bad_max_bytes;
+bad_limit(claim_max_bytes) -> bad_claim_max_bytes;
+bad_limit(claim_max_ms) -> bad_claim_max_ms.
 
 -spec save_snapshot(state(), gakudan_checkpointer:run_snapshot()) ->
     ok | {error, lease_lost | term()}.
@@ -131,7 +176,7 @@ save_snapshot_plain(Repo, Snapshot, Blob) ->
                 gakudan_run_schema,
                 Existing,
                 Changes,
-                [status, last_step, data, mac, updated_at]
+                [status, last_step, data, mac, key_id, updated_at]
             ),
             normalise(kura_repo_worker:update(Repo, CS));
         {error, not_found} ->
@@ -140,7 +185,7 @@ save_snapshot_plain(Repo, Snapshot, Blob) ->
                 gakudan_run_schema,
                 #{},
                 FullChanges,
-                [run_id, status, last_step, data, mac, updated_at, inserted_at]
+                [run_id, status, last_step, data, mac, key_id, updated_at, inserted_at]
             ),
             normalise(kura_repo_worker:insert(Repo, CS));
         {error, _} = Err ->
@@ -198,7 +243,18 @@ insert_owned(Repo, Snapshot, Blob, Owner, ExpDt) ->
         gakudan_run_schema,
         #{},
         Changes,
-        [run_id, status, last_step, data, mac, updated_at, inserted_at, owner_id, lease_expires_at]
+        [
+            run_id,
+            status,
+            last_step,
+            data,
+            mac,
+            key_id,
+            updated_at,
+            inserted_at,
+            owner_id,
+            lease_expires_at
+        ]
     ),
     normalise(kura_repo_worker:insert(Repo, CS)).
 
@@ -216,7 +272,7 @@ update_owned(Repo, Existing, Snapshot, Blob, Owner, ExpDt) ->
         gakudan_run_schema,
         Existing,
         Changes,
-        [status, last_step, data, mac, updated_at, owner_id, lease_expires_at]
+        [status, last_step, data, mac, key_id, updated_at, owner_id, lease_expires_at]
     ),
     normalise(kura_repo_worker:update(Repo, CS)).
 
@@ -327,88 +383,180 @@ load_tool_result(State, RunId, ToolStepId) ->
 
 -spec claim_runs(state(), gakudan_checkpointer:owner_id(), gakudan_checkpointer:claim_opts()) ->
     {ok, [gakudan_checkpointer:run_snapshot()]} | {error, term()}.
-claim_runs(#{repo := Repo} = State, OwnerId, #{lease_ttl_ms := Ttl, limit := Limit}) ->
-    NowMs = erlang:system_time(millisecond),
-    Lease = #{
-        owner => OwnerId,
-        now => system_time_datetime(NowMs),
-        expires => system_time_datetime(NowMs + Ttl)
-    },
-    Fun = fun() -> claim(State, Lease, Limit, []) end,
-    try kura_repo_worker:transaction(Repo, Fun) of
-        {ok, Snaps} -> {ok, Snaps};
-        {error, _} = Err -> Err;
-        Other -> {error, {claim_failed, Other}}
-    catch
-        Class:Reason -> {error, {claim_failed, {Class, Reason}}}
-    end.
-
-%% Every row a pass reads is either claimed, leased without being returned
-%% (undecodable here, maybe not on another node) or quarantined, so none
-%% qualifies for the next pass and refused rows cannot fill every batch.
-claim(#{repo := Repo} = State, #{now := Now} = Lease, Want, Acc) ->
-    Q0 = kura_query:from(gakudan_run_schema),
-    Q1 = kura_query:where(Q0, {status, in, ?ACTIVE}),
-    Q2 = kura_query:where(Q1, {mac, is_not_nil}),
-    Q3 = kura_query:where(Q2, {'or', [{lease_expires_at, is_nil}, {lease_expires_at, '<', Now}]}),
-    Q4 = kura_query:order_by(Q3, [{updated_at, asc}]),
-    Q5 = kura_query:limit(kura_query:select_expr(Q4, columns(State, snapshot)), Want),
-    Q = kura_query:lock(Q5, ~"FOR UPDATE SKIP LOCKED"),
-    case kura_repo_worker:all(Repo, Q) of
-        {ok, []} ->
-            {ok, lists:reverse(Acc)};
-        {ok, Rows} ->
-            Sorted = [{Row, claimable(State, Row)} || Row <- Rows],
-            Snaps = [Snap || {_, {ok, Snap}} <- Sorted],
-            Leased = [Id || {#{run_id := Id}, R} <- Sorted, leased(R)],
-            Refused = [Id || {#{run_id := Id}, R} <- Sorted, not leased(R)],
-            maybe
-                ok ?= take(Repo, Leased, Lease),
-                ok ?= quarantine(Repo, Refused),
-                Acc1 = lists:reverse(Snaps, Acc),
-                case length(Rows) < Want orelse length(Snaps) =:= Want of
-                    true -> {ok, lists:reverse(Acc1)};
-                    false -> claim(State, Lease, Want - length(Snaps), Acc1)
-                end
+claim_runs(#{key := Ref} = State, OwnerId, #{lease_ttl_ms := Ttl, limit := Limit}) ->
+    case gakudan_key:resolve(Ref) of
+        {ok, Key} ->
+            #{claim_max_bytes := MaxBytes, claim_max_ms := MaxMs} = State,
+            Ctx = #{
+                owner => OwnerId,
+                ttl => Ttl,
+                key_id => gakudan_key:key_id(Key),
+                deadline => erlang:monotonic_time(millisecond) + MaxMs,
+                budget => MaxBytes
+            },
+            try
+                ok = foreign_key(State, Ctx),
+                claim(State, Ctx, Limit, start, [])
+            catch
+                Class:Reason -> {error, {claim_failed, {Class, Reason}}}
             end;
         {error, _} = Err ->
             Err
     end.
 
-claimable(State, #{run_id := RunId} = Row) ->
-    case open_snapshot(State, Row) of
-        {ok, _} = Ok ->
-            Ok;
-        {error, snapshot_undecodable} = Err ->
-            ?LOG_WARNING(#{
-                event => gakudan_claim_undecodable, run_id => RunId, reason => snapshot_undecodable
-            }),
-            Err;
-        {error, Reason} = Err ->
-            ?LOG_WARNING(#{event => gakudan_claim_quarantined, run_id => RunId, reason => Reason}),
+claim(State, Ctx, Want, Cursor, Acc) ->
+    case kura_repo_worker:all(maps:get(repo, State), candidates(Ctx, Cursor)) of
+        {ok, []} ->
+            {ok, lists:reverse(Acc)};
+        {ok, Rows} ->
+            case visit(State, Ctx, Rows, Want, Acc) of
+                {more, Ctx1, Want1, Acc1} when length(Rows) =:= ?PAGE ->
+                    #{updated_at := At, run_id := Id} = lists:last(Rows),
+                    claim(State, Ctx1, Want1, {At, Id}, Acc1);
+                {_, _Ctx, _Want, Acc1} ->
+                    {ok, lists:reverse(Acc1)}
+            end;
+        {error, _} = Err ->
             Err
     end.
 
-leased({ok, _}) -> true;
-leased({error, snapshot_undecodable}) -> true;
-leased({error, _}) -> false.
+%% Ids and blob sizes only: no blob is read until its row is locked.
+candidates(#{key_id := KeyId}, Cursor) ->
+    Q0 = kura_query:where(
+        claimable(kura_query:from(gakudan_run_schema), utc_now()), {mac, is_not_nil}
+    ),
+    Q1 = kura_query:where(Q0, {'or', [{key_id, is_nil}, {key_id, '=', KeyId}]}),
+    Q2 = after_cursor(Q1, Cursor),
+    Q3 = kura_query:order_by(Q2, [{updated_at, asc}, {run_id, asc}]),
+    Size = {fragment, ~"length(data)", []},
+    Cols = [{run_id, run_id}, {updated_at, updated_at}, {size, Size}],
+    kura_query:limit(kura_query:select_expr(Q3, Cols), ?PAGE).
 
-take(_Repo, [], _Lease) ->
-    ok;
-take(Repo, RunIds, #{owner := Owner, expires := Exp}) ->
-    set_owner(Repo, RunIds, Owner, Exp).
+claimable(Q, Now) ->
+    Q1 = kura_query:where(Q, {status, in, ?ACTIVE}),
+    kura_query:where(Q1, {'or', [{lease_expires_at, is_nil}, {lease_expires_at, '<', Now}]}).
 
-quarantine(_Repo, []) ->
-    ok;
-quarantine(Repo, RunIds) ->
-    set_owner(Repo, RunIds, ?QUARANTINE_OWNER, ?QUARANTINE_UNTIL).
+after_cursor(Q, start) ->
+    Q;
+after_cursor(Q, {At, Id}) ->
+    kura_query:where(
+        Q, {'or', [{updated_at, '>', At}, {'and', [{updated_at, '=', At}, {run_id, '>', Id}]}]}
+    ).
 
-set_owner(Repo, RunIds, Owner, Exp) ->
-    Q = kura_query:where(kura_query:from(gakudan_run_schema), {run_id, in, RunIds}),
+visit(_State, Ctx, _Rows, 0, Acc) ->
+    {done, Ctx, 0, Acc};
+visit(_State, Ctx, [], Want, Acc) ->
+    {more, Ctx, Want, Acc};
+visit(State, #{deadline := Deadline, budget := Budget} = Ctx, [Row | Rest], Want, Acc) ->
+    #{run_id := RunId, size := Size} = Row,
+    #{max_bytes := Max, claim_max_bytes := MaxBytes} = State,
+    Started = Budget < MaxBytes,
+    case erlang:monotonic_time(millisecond) >= Deadline of
+        true ->
+            {done, Ctx, Want, Acc};
+        false when is_integer(Size), Size > Max ->
+            _ = attempt(State, Ctx, RunId, too_large),
+            visit(State, Ctx, Rest, Want, Acc);
+        false when Started, is_integer(Size), Size > Budget ->
+            {done, Ctx, Want, Acc};
+        false ->
+            Ctx1 = Ctx#{budget := Budget - bytes(Size)},
+            case attempt(State, Ctx1, RunId, read) of
+                {ok, Snap} -> visit(State, Ctx1, Rest, Want - 1, [Snap | Acc]);
+                _ -> visit(State, Ctx1, Rest, Want, Acc)
+            end
+    end.
+
+bytes(Size) when is_integer(Size) -> Size;
+bytes(_) -> 0.
+
+%% One candidate, one short transaction. The lease condition is checked again
+%% under the lock: another node may have taken the row since it was listed.
+attempt(#{repo := Repo} = State, #{owner := Owner, ttl := Ttl} = Ctx, RunId, Mode) ->
+    Fun = fun() ->
+        Q0 = kura_query:where(kura_query:from(gakudan_run_schema), {run_id, '=', RunId}),
+        Q1 = kura_query:where(claimable(Q0, utc_now()), {mac, is_not_nil}),
+        Q2 = kura_query:select_expr(Q1, columns(State, snapshot)),
+        Q = kura_query:lock(Q2, ~"FOR UPDATE SKIP LOCKED"),
+        case kura_repo_worker:all(Repo, Q) of
+            {ok, []} ->
+                {done, skipped};
+            {ok, [Row]} ->
+                Expires = system_time_datetime(erlang:system_time(millisecond) + Ttl),
+                case judge(State, Row, Mode) of
+                    {ok, Snap} ->
+                        ok = set_owner(Repo, RunId, Owner, Expires),
+                        {done, {ok, Snap}};
+                    {error, Reason} ->
+                        ok = set_owner(Repo, RunId, ?REFUSED_OWNER, Expires),
+                        {done, {refused, Reason}}
+                end;
+            {error, _} = Err ->
+                Err
+        end
+    end,
+    case transact(Repo, Fun) of
+        {refused, Reason} = Refused ->
+            refused(Ctx, RunId, Reason),
+            Refused;
+        Other ->
+            Other
+    end.
+
+%% Drivers differ on whether a transaction's value comes back wrapped in ok.
+transact(Repo, Fun) ->
+    case kura_repo_worker:transaction(Repo, Fun) of
+        {ok, {done, Value}} -> Value;
+        {done, Value} -> Value;
+        {error, _} = Err -> Err;
+        Other -> {error, {transaction_failed, Other}}
+    end.
+
+judge(_State, _Row, too_large) -> {error, snapshot_too_large};
+judge(State, Row, read) -> open_snapshot(State, Row).
+
+refused(#{owner := Owner}, RunId, Reason) ->
+    ?LOG_NOTICE(#{event => gakudan_claim_refused, run_id => RunId, reason => Reason}),
+    telemetry:execute(
+        [gakudan, claim, refused], #{count => 1}, #{
+            run_id => RunId, reason => Reason, owner_id => Owner
+        }
+    ).
+
+set_owner(Repo, RunId, Owner, Exp) ->
+    Q = kura_query:where(kura_query:from(gakudan_run_schema), {run_id, '=', RunId}),
     case kura_repo_worker:update_all(Repo, Q, #{owner_id => Owner, lease_expires_at => Exp}) of
         {ok, _} -> ok;
         {error, _} = Err -> Err
     end.
+
+%% Rows under another key are skipped, not refused: this node is the one
+%% that is wrong. Said once per node, the first time one is seen.
+foreign_key(#{repo := Repo}, #{key_id := KeyId}) ->
+    case persistent_term:get({?MODULE, foreign_key}, false) of
+        true ->
+            ok;
+        false ->
+            Q0 = kura_query:where(kura_query:from(gakudan_run_schema), {status, in, ?ACTIVE}),
+            Q1 = kura_query:where(Q0, {key_id, is_not_nil}),
+            Q2 = kura_query:where(Q1, {key_id, '!=', KeyId}),
+            Q = kura_query:limit(kura_query:select(Q2, [run_id, key_id]), 1),
+            case kura_repo_worker:all(Repo, Q) of
+                {ok, [#{run_id := RunId, key_id := Other}]} ->
+                    ?LOG_WARNING(#{
+                        event => gakudan_claim_foreign_key,
+                        run_id => RunId,
+                        key_id => Other,
+                        own_key_id => KeyId
+                    }),
+                    persistent_term:put({?MODULE, foreign_key}, true);
+                _ ->
+                    ok
+            end
+    end.
+
+utc_now() ->
+    system_time_datetime(erlang:system_time(millisecond)).
 
 -spec renew_leases(state(), gakudan_checkpointer:owner_id(), [gakudan:run_id()], pos_integer()) ->
     {ok, [gakudan:run_id()]} | {error, term()}.
@@ -445,57 +593,52 @@ release_run(#{repo := Repo}, OwnerId, RunId) ->
     end.
 
 -doc """
-Authenticate the rows of `runs` that were written before the checkpointer was
-keyed, trusting them as they are. A one-off upgrade step: run it after
-deploying the key and before any run starts or resumes on the new version.
+The content inventory `seal_legacy/2` needs, for each of `RunIds`: the
+lowercase hex SHA-256 over the run's snapshot row, then its step records by
+`step_id`, then its tool results by `tool_step_id`, each framed as
+`<<Kind:8, IdSize:16, Id/binary, DataSize:32, Data/binary>>` (`Kind` 1, 2, 3;
+a blob over `max_bytes` is framed with `DataSize` `16#FFFFFFFF` and no data).
 
-It is never a fix for `snapshot_unauthenticated` on a live system. Once any
-run row carries a MAC the upgrade has happened, and a row without one was
-written by something other than gakudan, so sealing is refused with
-`{error, already_keyed}` unless `force => true`. Each sealed row is logged
-at warning. Rows whose blob is over `max_bytes` are left unsealed and listed
-under `skipped`. See [ADR 0027](docs/adr/0027-authenticated-snapshots.md).
+Take it before deploying the key, while the runs are not running, and keep it
+where the database's writers cannot reach. Only `repo` (and `max_bytes`) is
+read from `Opts`, so it runs before a key exists. A run with no snapshot row
+is left out.
 """.
--spec seal_legacy(state(), #{runs := [gakudan:run_id()], force => boolean()}) ->
-    {ok, #{kind() => non_neg_integer(), skipped := [{kind(), binary()}]}} | {error, term()}.
-seal_legacy(#{key := Ref} = State, #{runs := [_ | _] = Runs} = Opts) ->
-    case lists:all(fun is_binary/1, Runs) of
-        true -> seal_runs(State#{runs => Runs}, Ref, maps:get(force, Opts, false));
-        false -> {error, {bad_runs, Runs}}
-    end;
-seal_legacy(_State, Opts) ->
-    {error, {bad_runs, maps:get(runs, Opts, undefined)}}.
-
-seal_runs(State, Ref, Force) ->
-    case {unkeyed(State, Force), gakudan_key:resolve(Ref)} of
-        {ok, {ok, Key}} -> seal_kinds(State, Key, [snapshot, step, tool_result], #{skipped => []});
-        {ok, {error, _} = Err} -> Err;
-        {{error, _} = Err, _} -> Err
+-spec inventory(#{repo := module(), _ => _}, [gakudan:run_id()]) ->
+    {ok, inventory()} | {error, term()}.
+inventory(#{repo := Repo} = Opts, RunIds) when is_list(RunIds) ->
+    State = #{repo => Repo, max_bytes => maps:get(max_bytes, Opts, ?MAX_BYTES)},
+    try
+        {ok,
+            #{
+                RunId => Digest
+             || RunId <- RunIds,
+                {ok, Digest} <- [digest(State, RunId)]
+            }}
+    catch
+        throw:{?MODULE, Err} -> Err
     end.
 
-unkeyed(_State, true) ->
-    ok;
-unkeyed(#{repo := Repo}, _Force) ->
-    Q0 = kura_query:where(kura_query:from(gakudan_run_schema), {mac, is_not_nil}),
-    Q = kura_query:limit(kura_query:select(Q0, [run_id]), 1),
-    case kura_repo_worker:all(Repo, Q) of
-        {ok, []} -> ok;
-        {ok, [_]} -> {error, already_keyed};
-        {error, _} = Err -> Err
+digest(State, RunId) ->
+    case walk(State, undefined, RunId, snapshot, start, crypto:hash_init(sha256), #{}) of
+        {_, #{snapshot := 0}} ->
+            not_found;
+        {Ctx, Seen} ->
+            Ctx1 = walk_rest(State, undefined, RunId, [step, tool_result], Ctx, Seen),
+            {ok, binary:encode_hex(crypto:hash_final(element(1, Ctx1)), lowercase)}
     end.
 
-seal_kinds(_State, _Key, [], Acc) ->
-    {ok, Acc};
-seal_kinds(State, Key, [Kind | Rest], Acc) ->
-    case seal_pages(State, Key, Kind, start, Acc#{Kind => 0}) of
-        {ok, Acc1} -> seal_kinds(State, Key, Rest, Acc1);
-        {error, _} = Err -> Err
-    end.
+walk_rest(_State, _Key, _RunId, [], Ctx, Seen) ->
+    {Ctx, Seen};
+walk_rest(State, Key, RunId, [Kind | Rest], Ctx, Seen) ->
+    {Ctx1, Seen1} = walk(State, Key, RunId, Kind, start, Ctx, Seen),
+    walk_rest(State, Key, RunId, Rest, Ctx1, Seen1).
 
-seal_pages(#{repo := Repo, runs := Runs} = State, Key, Kind, Cursor, Acc) ->
+%% Pages through one kind of a run's rows in pk order, hashing each into the
+%% digest and, with a key, sealing the ones without a MAC.
+walk(#{repo := Repo} = State, Key, RunId, Kind, Cursor, Ctx, Seen) ->
     Pk = pk(Kind),
-    Q00 = kura_query:where(kura_query:from(schema(Kind)), {mac, is_nil}),
-    Q0 = kura_query:where(Q00, {run_id, in, Runs}),
+    Q0 = kura_query:where(kura_query:from(schema(Kind)), {run_id, '=', RunId}),
     Q1 =
         case Cursor of
             start -> Q0;
@@ -503,46 +646,154 @@ seal_pages(#{repo := Repo, runs := Runs} = State, Key, Kind, Cursor, Acc) ->
         end,
     Q2 = kura_query:order_by(Q1, [{Pk, asc}]),
     Q = kura_query:limit(kura_query:select_expr(Q2, columns(State, Kind)), ?PAGE),
-    case kura_repo_worker:all(Repo, Q) of
-        {ok, []} ->
-            {ok, Acc};
-        {ok, Rows} ->
-            case seal_rows(Repo, Key, Kind, Rows, Acc) of
-                {ok, Acc1} ->
-                    #{Pk := Last} = lists:last(Rows),
-                    seal_pages(State, Key, Kind, Last, Acc1);
-                {error, _} = Err ->
-                    Err
-            end;
-        {error, _} = Err ->
-            Err
+    Rows = unwrap(kura_repo_worker:all(Repo, Q)),
+    {Ctx1, Seen1} = hash_rows(State, Key, Kind, Rows, Ctx, Seen#{Kind => maps:get(Kind, Seen, 0)}),
+    case length(Rows) < ?PAGE of
+        true ->
+            {Ctx1, Seen1};
+        false ->
+            #{Pk := Last} = lists:last(Rows),
+            walk(State, Key, RunId, Kind, Last, Ctx1, Seen1)
     end.
 
-seal_rows(_Repo, _Key, _Kind, [], Acc) ->
-    {ok, Acc};
-seal_rows(Repo, Key, Kind, [Row | Rest], #{skipped := Skipped} = Acc) ->
-    Pk = pk(Kind),
-    #{Pk := Id} = Row,
-    case Row of
-        #{data := Blob} when is_binary(Blob) ->
+hash_rows(_State, _Key, _Kind, [], Ctx, Seen) ->
+    {Ctx, Seen};
+hash_rows(State, Key, Kind, [Row | Rest], Ctx, Seen) ->
+    Id = maps:get(pk(Kind), Row),
+    Data = maps:get(data, Row, null),
+    Frame =
+        case is_binary(Data) of
+            true -> <<(byte_size(Data)):32, Data/binary>>;
+            false -> <<16#FFFFFFFF:32>>
+        end,
+    Ctx1 = crypto:hash_update(Ctx, [<<(kind_tag(Kind)):8, (byte_size(Id)):16>>, Id, Frame]),
+    Seen1 = seal_row(State, Key, Kind, Row, Seen#{Kind := maps:get(Kind, Seen) + 1}),
+    hash_rows(State, Key, Kind, Rest, Ctx1, Seen1).
+
+seal_row(_State, undefined, _Kind, _Row, Seen) ->
+    Seen;
+seal_row(#{repo := Repo}, Key, Kind, Row, Seen) ->
+    Id = maps:get(pk(Kind), Row),
+    case {maps:get(mac, Row, null), maps:get(data, Row, null)} of
+        {Mac, _} when is_binary(Mac) ->
+            Seen;
+        {_, Blob} when is_binary(Blob) ->
             Mac = gakudan_key:mac(Key, domain(Kind), ids(Kind, Row) ++ [Blob]),
-            Q0 = kura_query:where(kura_query:from(schema(Kind)), {Pk, '=', Id}),
-            Q = kura_query:where(Q0, {mac, is_nil}),
-            case kura_repo_worker:update_all(Repo, Q, #{mac => Mac}) of
-                {ok, _} ->
-                    ?LOG_WARNING(#{
-                        event => gakudan_checkpoint_sealed,
-                        kind => Kind,
-                        run_id => maps:get(run_id, Row),
-                        id => Id
-                    }),
-                    seal_rows(Repo, Key, Kind, Rest, Acc#{Kind := maps:get(Kind, Acc) + 1});
-                {error, _} = Err ->
-                    Err
-            end;
+            Q = kura_query:where(kura_query:from(schema(Kind)), {pk(Kind), '=', Id}),
+            _ = unwrap(kura_repo_worker:update_all(Repo, Q, keyed(Kind, Key, #{mac => Mac}))),
+            Seen#{sealed => [{Kind, Id} | maps:get(sealed, Seen, [])]};
         _ ->
-            seal_rows(Repo, Key, Kind, Rest, Acc#{skipped := [{Kind, Id} | Skipped]})
+            Seen#{skipped => [{Kind, Id} | maps:get(skipped, Seen, [])]}
     end.
+
+kind_tag(snapshot) -> 1;
+kind_tag(step) -> 2;
+kind_tag(tool_result) -> 3.
+
+unwrap({ok, Value}) -> Value;
+unwrap({error, _} = Err) -> throw({?MODULE, Err}).
+
+-doc """
+Authenticate the rows of the runs in `Inventory` that were written before
+the checkpointer was keyed. A one-off upgrade step: take `inventory/2` of the
+runs before deploying the key, then run this after deploying it and before
+any of them starts or resumes on the new version.
+
+Each run is sealed in its own transaction, under a lock on its run row. The
+digest of its rows is computed again as they are sealed, and the run is
+rolled back and refused unless it equals the inventory's, so a row edited
+after the inventory was taken is never keyed. Rows that already have a MAC
+are left alone; a blob over `max_bytes` is left unsealed and listed under
+`skipped`. Each sealed row is logged at warning.
+
+Returns `{ok, #{sealed := [{Kind, Id}], skipped := [{Kind, Id}],
+refused := [{RunId, Reason}]}}`, `Reason` being `inventory_mismatch` or
+`not_found`. See [ADR 0027](docs/adr/0027-authenticated-snapshots.md).
+""".
+-spec seal_legacy(state(), inventory()) ->
+    {ok, #{
+        sealed := [{kind(), binary()}],
+        skipped := [{kind(), binary()}],
+        refused := [{gakudan:run_id(), term()}]
+    }}
+    | {error, term()}.
+seal_legacy(#{key := Ref} = State, Inventory) when is_map(Inventory), map_size(Inventory) > 0 ->
+    Valid = [ok || RunId := Digest <- Inventory, is_binary(RunId), is_binary(Digest)],
+    case {length(Valid) =:= map_size(Inventory), gakudan_key:resolve(Ref)} of
+        {false, _} ->
+            {error, {bad_inventory, Inventory}};
+        {true, {ok, Key}} ->
+            Results = [{RunId, seal_run(State, Key, RunId, D)} || RunId := D <- Inventory],
+            {ok, #{
+                sealed => [E || {_, {ok, #{sealed := S}}} <- Results, E <- S],
+                skipped => [E || {_, {ok, #{skipped := S}}} <- Results, E <- S],
+                refused => [{RunId, R} || {RunId, {error, R}} <- Results]
+            }};
+        {true, {error, _} = Err} ->
+            Err
+    end;
+seal_legacy(_State, Inventory) ->
+    {error, {bad_inventory, Inventory}}.
+
+-spec seal_run(state(), binary(), gakudan:run_id(), binary()) ->
+    {ok, #{sealed := [{kind(), binary()}], skipped := [{kind(), binary()}]}} | {error, term()}.
+seal_run(#{repo := Repo} = State, Key, RunId, Expected) ->
+    Fun = fun() ->
+        Q0 = kura_query:where(kura_query:from(gakudan_run_schema), {run_id, '=', RunId}),
+        case
+            unwrap(
+                kura_repo_worker:all(
+                    Repo, kura_query:lock(kura_query:select(Q0, [run_id]), ~"FOR UPDATE")
+                )
+            )
+        of
+            [] ->
+                throw({?MODULE, {error, not_found}});
+            [_] ->
+                Seen0 = #{sealed => [], skipped => []},
+                {Ctx, Seen} = walk(
+                    State, Key, RunId, snapshot, start, crypto:hash_init(sha256), Seen0
+                ),
+                {Ctx1, Seen1} = walk_rest(State, Key, RunId, [step, tool_result], Ctx, Seen),
+                Found = binary:encode_hex(crypto:hash_final(Ctx1), lowercase),
+                case gakudan_key:equal(Found, Expected) of
+                    true -> {done, {ok, Seen1}};
+                    false -> throw({?MODULE, {error, inventory_mismatch}})
+                end
+        end
+    end,
+    try transact(Repo, Fun) of
+        {ok, #{sealed := Sealed} = Seen} ->
+            lists:foreach(
+                fun({K, Id}) ->
+                    ?LOG_WARNING(#{
+                        event => gakudan_checkpoint_sealed, kind => K, run_id => RunId, id => Id
+                    })
+                end,
+                Sealed
+            ),
+            {ok, #{sealed => entries(Sealed), skipped => entries(maps:get(skipped, Seen))}};
+        {error, _} = Err ->
+            Err
+    catch
+        throw:{?MODULE, Err} -> Err
+    end.
+
+%% Seen lists are built newest first; this also puts them back in order.
+-spec entries(term()) -> [{kind(), binary()}].
+entries(Rows) when is_list(Rows) ->
+    entries(Rows, []);
+entries(_) ->
+    [].
+
+entries([], Acc) -> Acc;
+entries([R | Rest], Acc) -> entries(Rest, entry(R) ++ Acc).
+
+-spec entry(term()) -> [{kind(), binary()}].
+entry({snapshot, Id}) when is_binary(Id) -> [{snapshot, Id}];
+entry({step, Id}) when is_binary(Id) -> [{step, Id}];
+entry({tool_result, Id}) when is_binary(Id) -> [{tool_result, Id}];
+entry(_) -> [].
 
 ids(snapshot, #{run_id := RunId}) -> [RunId];
 ids(step, #{run_id := RunId, step_id := Id}) -> [RunId, Id];
@@ -554,10 +805,16 @@ pack(#{key := Ref, max_bytes := Max}, Kind, Ids, Term) ->
         {false, _} ->
             {error, {too_large(Kind), byte_size(Blob)}};
         {true, {ok, Key}} ->
-            {ok, #{data => Blob, mac => gakudan_key:mac(Key, domain(Kind), Ids ++ [Blob])}};
+            {ok,
+                keyed(Kind, Key, #{
+                    data => Blob, mac => gakudan_key:mac(Key, domain(Kind), Ids ++ [Blob])
+                })};
         {true, {error, _} = Err} ->
             Err
     end.
+
+keyed(snapshot, Key, Blob) -> Blob#{key_id => gakudan_key:key_id(Key)};
+keyed(_Kind, _Key, Blob) -> Blob.
 
 fetch(#{repo := Repo} = State, Kind, Id) ->
     Q0 = kura_query:where(kura_query:from(schema(Kind)), {pk(Kind), '=', Id}),
@@ -588,23 +845,36 @@ open_snapshot(State, #{run_id := RunId, status := Column} = Row) ->
 
 %% A run's steps never run ahead of its latest snapshot by more than the
 %% fanout that snapshot records, so a verified step beyond that bound means
-%% an older snapshot was put back. Unverified rows beyond it are ignored, but
-%% a full page of them is treated as a rollback rather than read on.
-not_rolled_back(#{repo := Repo} = State, #{run_id := RunId, turn := Turn} = Snap) ->
+%% an older snapshot was put back. Steps are selected by run id alone and the
+%% turn is read from the verified blob, so an edited turn column hides
+%% nothing. The latest ?PAGE steps are checked, reading at most twice
+%% max_bytes of blobs; a step past that budget comes back without data and is
+%% skipped. This does not stop a writer who deletes the later steps too.
+not_rolled_back(
+    #{repo := Repo, max_bytes := Max} = State, #{run_id := RunId, turn := Turn} = Snap
+) when
+    is_integer(Turn)
+->
     Bound = Turn + fanout_width(maps:get(fanout, Snap, undefined)),
     Q0 = kura_query:where(kura_query:from(gakudan_step_schema), {run_id, '=', RunId}),
-    Q1 = kura_query:where(Q0, {turn, '>', Bound}),
-    Q = kura_query:limit(kura_query:select_expr(Q1, columns(State, step)), ?PAGE),
+    Q1 = kura_query:order_by(Q0, [{inserted_at, desc}, {step_id, desc}]),
+    Data = {
+        fragment,
+        ~"CASE WHEN length(data) <= ? AND sum(length(data)) OVER (ORDER BY inserted_at DESC, step_id DESC) <= ? THEN data END",
+        [Max, 2 * Max]
+    },
+    Cols = [{run_id, run_id}, {step_id, step_id}, {mac, mac}, {data, Data}],
+    Q = kura_query:limit(kura_query:select_expr(Q1, Cols), ?PAGE),
     case kura_repo_worker:all(Repo, Q) of
-        {ok, Rows} when length(Rows) >= ?PAGE ->
-            {error, snapshot_rolled_back};
         {ok, Rows} ->
-            Verified = [
+            Ahead = [
                 Id
              || #{step_id := Id} = Row <- Rows,
-                {ok, _} <- [unpack(State, step, [RunId, Id], Row)]
+                {ok, #{turn := T}} <- [unpack(State, step, [RunId, Id], Row)],
+                is_integer(T),
+                T > Bound
             ],
-            case Verified of
+            case Ahead of
                 [] -> ok;
                 [_ | _] -> {error, snapshot_rolled_back}
             end;

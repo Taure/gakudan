@@ -93,22 +93,41 @@ this closes, and an opt-out would stay switched on.
   that would mean writing a snapshot built from content it does not trust,
   and the row is left as evidence. A snapshot without a usable `config`, or
   any raise while resuming one run, is logged and skipped too.
-- `claim_runs/3` only selects rows that have a MAC, so legacy rows never
-  enter a batch. A selected row that fails verification, or fails one of the
-  rollback checks below, is quarantined in the same transaction: `owner_id`
-  becomes `!unverified` and `lease_expires_at` 9999-12-31, so no node claims
-  it again and it is logged once, at warning, as `gakudan_claim_quarantined`.
-  `data`, `mac` and `status` are not touched, so the row stays as evidence.
-  Without this the refused rows, being the oldest, filled every
-  `ORDER BY updated_at LIMIT n` batch and starved every other run. A row
-  whose blob verifies but does not decode on this node is leased for the
-  normal TTL and not returned, so another node may try it once the lease
-  lapses. To release a quarantined run after investigating it, clear
-  `owner_id` and `lease_expires_at`.
+- `claim_runs/3` only considers rows that have a MAC, so legacy rows never
+  enter a batch. It first selects candidate run ids with `length(data)`,
+  oldest first, without reading any blob. Each candidate is then handled in
+  its own short transaction: the row is locked `FOR UPDATE SKIP LOCKED` (the
+  lease condition checked again), a blob over `max_bytes` is refused unread,
+  and otherwise the blob is read and verified. A valid snapshot is leased to
+  the caller. A refused one (a MAC mismatch, a blob that does not decode on
+  this node, or a failed rollback check below) is leased for the normal TTL
+  to the owner `!refused`, with `data`, `mac` and `status` untouched, and
+  `[gakudan, claim, refused]` is emitted with the run id and the reason
+  (ADR 0001). The row drops out of the following claims, so refused rows,
+  being the oldest, no longer fill every `ORDER BY updated_at LIMIT n` batch
+  and starve the other runs, and it is tried again once the lease lapses.
+  There is no permanent quarantine: a transient edit that is undone, a node
+  that was deployed with the wrong key, or a raised `max_bytes` all heal
+  without an operator.
+- One `claim_runs/3` call reads at most `claim_max_bytes` of blobs (default
+  64 MiB) and takes no new candidate after `claim_max_ms` (default 5000 ms),
+  both `init/1` options, so junk rows cannot hold a claim for long. The lease
+  server runs each claim in a linked worker process, so a slow claim never
+  delays lease renewal.
+- Each run row stores `key_id`, the first 8 bytes of
+  HMAC-SHA256(key, `gakudan/key-id`) in hex (`gakudan_key:key_id/1`). A claim
+  only considers rows with no `key_id` or its own, so a node deployed with
+  the wrong key skips every row instead of refusing good runs, and logs
+  `gakudan_claim_foreign_key` at warning once per node when it sees one.
 - The resumer and the lease server refuse a snapshot whose status is
   `completed` or `{error, _}` (`gakudan_checkpointer:resumable/1`), and
   `[gakudan, resume, succeeded]` carries the resumed `turn` and `last_step`
   so a run that went backwards shows up in telemetry.
+- A supervised restart of a run (its statem restarted under the run
+  supervisor) that finds a snapshot it cannot load stops the run with
+  `{snapshot_refused, Reason}` and writes nothing, so the row stays as
+  evidence. Only `not_found` starts the run fresh. Before, any load error
+  started it fresh and its first save overwrote the row (#83).
 - `fork_from` fails with the load error.
 - A step record or tool result that does not verify fails the call with
   `{error, {checkpoint, Reason}}`: it is neither replayed nor re-executed.
@@ -142,13 +161,22 @@ audit chain's head anchor does, and is left out. Two cheap checks narrow it:
   differ when one was edited);
 - step records are append-only and a run's steps never get ahead of its
   latest snapshot by more than the fanout that snapshot records
-  (`turn + length(fanout.agents)`). A verified step record beyond that bound
-  fails the load with `snapshot_rolled_back`. Unverified step rows beyond it
-  are ignored, but a full page (64) of them is also treated as a rollback
-  rather than read on.
+  (`turn + length(fanout.agents)`). The run's latest 64 step records are
+  selected by `run_id` alone, newest first, reading at most twice
+  `max_bytes` of blobs; each is verified, and if the turn decoded from a
+  verified blob is beyond that bound the load fails with
+  `snapshot_rolled_back`. Neither the `turn` column nor any other column
+  decides the outcome, so editing it hides nothing. Unverified step rows are
+  ignored.
 
-An attacker who rolls back the snapshot, edits the status column to match
-and deletes the later step rows is still not detected.
+These checks catch an accidental rollback (a restored backup of one table, a
+script that rewrote the wrong row) and an edit of the columns. They do not
+catch an adversarial rollback by a writer of the database who also deletes
+the later step rows, or edits `inserted_at` to push them out of the window:
+nothing left in the database contradicts the old snapshot. Detecting that
+needs an anchor outside the checkpoint tables, for example the snapshot MAC
+recorded in the keyed audit chain (ADR 0025) on every save and compared on
+load. That is future work.
 
 ### Rows written before the key
 
@@ -157,21 +185,27 @@ is a one-off upgrade step, never a fix for `snapshot_unauthenticated`: it
 turns whatever the rows hold into verified snapshots, so on a live system it
 would launder an attacker's row. It therefore:
 
-- takes an explicit list, `seal_legacy(State, #{runs := [RunId]})`, of the
-  runs in flight across the upgrade, taken from an inventory made before
-  the database could have been written by anyone else, and MACs only the
-  rows of those runs (snapshot, steps, tool results) that have none;
-- refuses with `{error, already_keyed}` once any `gakudan_runs` row has a
-  MAC, because by then the upgrade has happened and an unkeyed row was not
-  written by gakudan; `force => true` overrides this for an operator who has
-  checked the rows by hand;
+- takes a content-bound inventory, `seal_legacy(State, #{RunId => Digest})`.
+  `gakudan_checkpointer_kura:inventory(#{repo => Repo}, RunIds)` computes
+  it: per run, the SHA-256 over the snapshot row, the step records by
+  `step_id` and the tool results by `tool_step_id`, each framed with its
+  kind, id and size. The operator takes it **before deploying the key**,
+  while no node is running, and stores it where the database's writers
+  cannot reach;
+- seals each run in its own transaction, under a lock on its run row,
+  recomputing the digest over the rows as it seals them, and rolls the run
+  back and reports it under `refused` (`inventory_mismatch`) unless the
+  digest matches. A row edited between inventory and seal is never keyed,
+  and a run the inventory does not list is never touched;
+- MACs only rows that have none, setting `key_id` on run rows;
 - logs every sealed row at warning (`gakudan_checkpoint_sealed`);
-- reports the counts and any row over `max_bytes` it skipped.
+- returns the sealed rows, the rows over `max_bytes` it skipped, and the
+  refused runs.
 
 Old and new nodes must not run together during the upgrade: an old node
 writes rows without a MAC, which the new ones refuse and which sealing would
-then have to vouch for. Stop every node, deploy the key and the new version,
-seal the inventoried runs, then start the nodes. There is no permanent
+then have to vouch for. Stop every node, take the inventory, deploy the key and
+the new version, seal the inventoried runs, then start the nodes. There is no permanent
 opt-in to accept unauthenticated rows.
 
 ## Consequences
@@ -194,8 +228,10 @@ opt-in to accept unauthenticated rows.
   shell, a resume can fail as `snapshot_undecodable` until the agent, router
   and tool modules are loaded.
 - Rolling a run back to an older snapshot of itself is detected only when
-  the status column or a later verified step record gives it away.
-- A quarantined run stays paused until an operator clears it.
+  the status column or a later verified step record gives it away; an
+  adversary who deletes the later step rows is not detected.
+- A refused run is retried, and refused again, every lease TTL until it
+  verifies, emitting `[gakudan, claim, refused]` each time.
 - One more secret to manage; losing it makes every checkpoint unreadable.
 - `gakudan_key` duplicates the resolver the keyed audit chain introduced
   (ADR 0025, a separate change); whichever lands second switches
