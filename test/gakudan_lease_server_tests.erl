@@ -1,16 +1,25 @@
 -module(gakudan_lease_server_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-export([event/4, log/2]).
+
 renew_not_blocked_by_claim_test_() ->
     {spawn, ?_test(renew_not_blocked())}.
 
+claim_resumes_test_() ->
+    {spawn, {timeout, 30, ?_test(claim_resumes())}}.
+
+claim_refusals_test_() ->
+    {spawn, {timeout, 30, ?_test(claim_refusals())}}.
+
 renew_not_blocked() ->
+    clean(),
     process_flag(trap_exit, true),
     application:set_env(gakudan, lease, #{
         enabled => true, renew_interval_ms => 20, claim_interval_ms => 20, owner_id => ~"node-t"
     }),
     application:set_env(
-        gakudan, default_checkpointer, {slow_claim_checkpointer, #{report => self()}}
+        gakudan, default_checkpointer, {lease_stub_checkpointer, #{report => self()}}
     ),
     {ok, Registry} = gakudan_registry:start_link(),
     Run = spawn_link(fun() ->
@@ -41,13 +50,162 @@ renew_not_blocked() ->
         after 2000 -> error(no_next_claim)
         end
     after
-        unlink(Server),
-        exit(Server, shutdown),
+        reap(Server),
         Run ! stop,
-        unlink(Registry),
-        exit(Registry, shutdown),
-        application:unset_env(gakudan, lease),
-        application:unset_env(gakudan, default_checkpointer)
+        reap(Registry),
+        clean()
+    end.
+
+claim_resumes() ->
+    Events = claim([snapshot(~"lease-ok", idle)]),
+    [{succeeded, _, #{system_time := T}, Meta}] = [E || {succeeded, _, _, _} = E <- Events],
+    ?assert(is_integer(T)),
+    ?assertEqual(#{run_id => ~"lease-ok", turn => 3, last_step => 2}, Meta),
+    ?assertMatch([{claimed, _, #{count := 1}, #{owner_id := ~"node-t"}}], [
+        E
+     || {claimed, _, _, _} = E <- Events
+    ]).
+
+claim_refusals() ->
+    Running = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Snapshots = [
+        snapshot(~"lease-done", completed),
+        snapshot(~"lease-live", idle),
+        maps:remove(config, snapshot(~"lease-bad", idle)),
+        snapshot(~"lease-good", idle)
+    ],
+    Events = claim(Snapshots, fun() ->
+        ok = gakudan_registry:register(~"lease-live", Running, Running, Running, Running)
+    end),
+    Running ! stop,
+    [{failed, _, #{system_time := T}, Meta}] = [E || {failed, _, _, _} = E <- Events],
+    ?assert(is_integer(T)),
+    ?assertEqual(#{run_id => ~"lease-done", reason => snapshot_terminal}, Meta),
+    ?assertMatch(
+        [{succeeded, _, _, #{run_id := ~"lease-good"}}], [E || {succeeded, _, _, _} = E <- Events]
+    ),
+    ?assertMatch([{claimed, _, #{count := 1}, _}], [E || {claimed, _, _, _} = E <- Events]),
+    Logs = [M || {log, #{msg := {report, M}}} <- Events],
+    ?assert(
+        lists:any(
+            fun
+                (
+                    #{
+                        event := gakudan_lease_resume_failed,
+                        run_id := ~"lease-bad",
+                        reason := {error, _}
+                    }
+                ) ->
+                    true;
+                (_) ->
+                    false
+            end,
+            Logs
+        )
+    ).
+
+claim(Snapshots) ->
+    claim(Snapshots, fun() -> ok end).
+
+claim(Snapshots, Setup) ->
+    clean(),
+    process_flag(trap_exit, true),
+    {ok, _} = application:ensure_all_started(gakudan),
+    application:set_env(gakudan, lease, #{
+        enabled => true,
+        renew_interval_ms => 60_000,
+        claim_interval_ms => 60_000,
+        owner_id => ~"node-t"
+    }),
+    application:set_env(
+        gakudan,
+        default_checkpointer,
+        {lease_stub_checkpointer, #{report => self(), claim => {return, Snapshots}}}
+    ),
+    Id = {?MODULE, self()},
+    Self = self(),
+    ok = telemetry:attach_many(
+        Id,
+        [[gakudan, resume, succeeded], [gakudan, resume, failed], [gakudan, lease, claimed]],
+        fun ?MODULE:event/4,
+        Self
+    ),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{report => Self}}),
+    Setup(),
+    {ok, Server} = gakudan_lease_server:start_link(),
+    try
+        Claimer =
+            receive
+                {claiming, Pid} -> Pid
+            after 2000 -> error(no_claim)
+            end,
+        Ref = monitor(process, Claimer),
+        receive
+            {'DOWN', Ref, process, Claimer, _} -> ok
+        after 10_000 -> error(claim_hung)
+        end,
+        drain([])
+    after
+        reap(Server),
+        clean()
+    end.
+
+snapshot(RunId, Status) ->
+    #{
+        run_id => RunId,
+        status => Status,
+        config => #{
+            run_id => RunId,
+            agents => [agent_a_mod],
+            router => {gakudan_router_round_robin, #{}},
+            llm => {gakudan_llm_stub, #{}}
+        },
+        last_step => 2,
+        blackboard => [],
+        kv => #{},
+        router_state => undefined,
+        statem_state => idle,
+        turn => 3,
+        updated_at => erlang:system_time(millisecond)
+    }.
+
+event([gakudan, _, Kind], Measurements, Meta, Pid) ->
+    Pid ! {Kind, self(), Measurements, Meta}.
+
+log(Event, #{config := #{report := Pid}}) ->
+    Pid ! {log, Event}.
+
+drain(Acc) ->
+    receive
+        {Kind, _, _, _} = E when Kind =:= succeeded; Kind =:= failed; Kind =:= claimed ->
+            drain([E | Acc]);
+        {log, _} = E ->
+            drain([E | Acc])
+    after 200 -> lists:reverse(Acc)
+    end.
+
+%% A test that was cut short (a mutant that hangs) must not leave the next
+%% one a registered name, a handler or a running app.
+clean() ->
+    _ = logger:remove_handler(?MODULE),
+    [telemetry:detach(Id) || #{id := {?MODULE, _} = Id} <- telemetry:list_handlers([gakudan])],
+    _ = application:stop(gakudan),
+    [reap(whereis(Name)) || Name <- [gakudan_lease_server, gakudan_registry]],
+    application:unset_env(gakudan, lease),
+    application:unset_env(gakudan, default_checkpointer).
+
+reap(undefined) ->
+    ok;
+reap(Pid) ->
+    unlink(Pid),
+    Ref = monitor(process, Pid),
+    exit(Pid, kill),
+    receive
+        {'DOWN', Ref, process, Pid, _} -> ok
     end.
 
 flush_renews() ->
