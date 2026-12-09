@@ -91,6 +91,29 @@ A `telemetry:span/3` around `RouterMod:next/2`. Emitted from the run statem.
 - Span metadata: `#{run_id, router := module()}`
 - Stop metadata (added): `#{decision := {next, atom()} | done}`
 
+#### `[gakudan, resume, attempted | succeeded | failed]`
+
+`telemetry:execute/3`, from the boot resumer (ADR 0004) and, for
+`succeeded` and `failed`, from the lease server when it resumes a claimed
+run (ADR 0023).
+
+- Measurements: `#{system_time := integer()}` (native units)
+- Metadata: `#{run_id}`; `succeeded` adds `turn := non_neg_integer()` and
+  `last_step := non_neg_integer()` from the resumed snapshot, so a run that
+  resumes behind where it was is visible (ADR 0027); `failed` adds
+  `reason := term()`.
+
+#### `[gakudan, claim, refused]`
+
+`telemetry:execute/3`, from `gakudan_checkpointer_kura:claim_runs/3`, each
+time a candidate row is refused: its blob is over `max_bytes`, fails its MAC,
+or fails a rollback check (ADR 0027). The row is leased to `!refused` for the
+claim's TTL, so the event repeats every TTL while the row stays bad.
+
+- Measurements: `#{count := 1}`
+- Metadata: `#{run_id, reason := term(), owner_id := binary()}` (`owner_id`
+  is the claiming node)
+
 ### Stability
 
 The event names, the keys present in measurements, and the keys present in

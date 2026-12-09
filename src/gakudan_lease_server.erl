@@ -7,6 +7,11 @@ Started under `gakudan_sup` only when `gakudan_lease:enabled()`. On a timer it
 each locally, and (b) renews the leases on runs live on this node, signalling
 any it has lost so the run fences itself.
 
+Claims run in a linked worker process, one at a time, so a slow claim (large
+blobs, a busy database) never delays a renew: the renew timer is handled
+here while the claim works. The next claim is scheduled when the previous
+one ends.
+
 Coordination is entirely through the shared checkpointer store; nodes never
 talk to each other. See ADR 0023.
 """.
@@ -22,10 +27,11 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 init([]) ->
+    process_flag(trap_exit, true),
     OwnerId = gakudan_lease:owner_id(),
     self() ! claim,
     self() ! renew,
-    {ok, #{owner => OwnerId}}.
+    {ok, #{owner => OwnerId, claimer => undefined}}.
 
 handle_call(_Msg, _From, State) ->
     {reply, {error, unknown_call}, State}.
@@ -33,10 +39,18 @@ handle_call(_Msg, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info(claim, #{claimer := undefined} = State) ->
+    Claimer = spawn_link(fun() -> do_claim(State) end),
+    {noreply, State#{claimer := Claimer}};
 handle_info(claim, State) ->
-    do_claim(State),
-    _ = erlang:send_after(gakudan_lease:claim_interval_ms(), self(), claim),
     {noreply, State};
+handle_info({'EXIT', Claimer, Reason}, #{claimer := Claimer} = State) ->
+    case Reason of
+        normal -> ok;
+        _ -> ?LOG_WARNING(#{event => gakudan_lease_claim_crashed, reason => Reason})
+    end,
+    _ = erlang:send_after(gakudan_lease:claim_interval_ms(), self(), claim),
+    {noreply, State#{claimer := undefined}};
 handle_info(renew, State) ->
     do_renew(State),
     _ = erlang:send_after(gakudan_lease:renew_interval_ms(), self(), renew),
@@ -51,7 +65,7 @@ do_claim(#{owner := OwnerId}) ->
             {ok, []} ->
                 ok;
             {ok, Snapshots} ->
-                Resumed = [ok || S <- Snapshots, resume_claimed(S) =:= ok],
+                Resumed = [ok || S <- Snapshots, guarded(S) =:= ok],
                 case Resumed of
                     [] ->
                         ok;
@@ -69,20 +83,46 @@ do_claim(#{owner := OwnerId}) ->
         end
     end).
 
+%% One claimed snapshot that raises must not take the lease server down with
+%% the rest of the batch.
+guarded(Snapshot) ->
+    try
+        resume_claimed(Snapshot)
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(#{
+                event => gakudan_lease_resume_failed,
+                run_id => maps:get(run_id, Snapshot, undefined),
+                reason => {Class, Reason}
+            }),
+            error
+    end.
+
 resume_claimed(#{run_id := RunId, config := Config} = Snapshot) ->
-    case gakudan_registry:lookup(RunId) of
+    maybe
+        {error, not_found} ?= gakudan_registry:lookup(RunId),
+        ok ?= gakudan_checkpointer:resumable(Snapshot),
+        {ok, _Sup, _RunId} ?= gakudan_runs_sup:resume_run(Config, Snapshot),
+        telemetry:execute(
+            [gakudan, resume, succeeded],
+            #{system_time => erlang:system_time()},
+            #{
+                run_id => RunId,
+                turn => maps:get(turn, Snapshot, undefined),
+                last_step => maps:get(last_step, Snapshot, undefined)
+            }
+        )
+    else
         {ok, _} ->
             already_running;
-        {error, not_found} ->
-            case gakudan_runs_sup:resume_run(Config, Snapshot) of
-                {ok, _Sup, _RunId} ->
-                    ok;
-                {error, Reason} ->
-                    ?LOG_WARNING(#{
-                        event => gakudan_lease_resume_failed, run_id => RunId, reason => Reason
-                    }),
-                    error
-            end
+        {error, Reason} ->
+            ?LOG_WARNING(#{event => gakudan_lease_resume_failed, run_id => RunId, reason => Reason}),
+            telemetry:execute(
+                [gakudan, resume, failed],
+                #{system_time => erlang:system_time()},
+                #{run_id => RunId, reason => Reason}
+            ),
+            error
     end.
 
 do_renew(#{owner := OwnerId}) ->

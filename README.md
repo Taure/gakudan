@@ -337,9 +337,36 @@ default impl uses `kura` and works against any kura backend
     }}
 ]},
  {gakudan, [
-    {default_checkpointer, {gakudan_checkpointer_kura, #{repo => my_repo}}}
+    {default_checkpointer, {gakudan_checkpointer_kura, #{
+        repo => my_repo,
+        key => {env, "GAKUDAN_CHECKPOINT_KEY"}
+    }}}
 ]}].
 ```
+
+A snapshot holds the run's whole config - guardrails, audit sink, key
+references - so every stored blob carries an HMAC-SHA256 under `key`, checked
+before anything is decoded. A row that fails is refused (`snapshot_tampered`)
+and the resumer skips it. `key` is `{env, Name}` or `{Mod, Fun}`, at least 32
+bytes (`openssl rand -base64 48`), one per deployment and separate from the
+audit key. Upgrading: stop every node and take a content inventory of the
+runs that were in flight, before the key is deployed:
+
+```erlang
+{ok, Inventory} = gakudan_checkpointer_kura:inventory(#{repo => my_repo}, InFlightRunIds).
+```
+
+Keep it where the database's writers cannot reach. Then deploy the key and
+the new version and authenticate those runs, once, before any node starts:
+
+```erlang
+{ok, S} = gakudan_checkpointer_kura:init(#{repo => my_repo, key => {env, "GAKUDAN_CHECKPOINT_KEY"}}),
+{ok, #{sealed := _, skipped := [], refused := []}} =
+    gakudan_checkpointer_kura:seal_legacy(S, Inventory).
+```
+
+A run whose rows changed after the inventory was taken is refused, not
+sealed. See [ADR 0027](docs/adr/0027-authenticated-snapshots.md).
 
 The kura backends ship in companion libraries: add **`kura_postgres`**
 (production) or **`kura_sqlite`** (local / embedded) to your `rebar.config`
@@ -376,7 +403,9 @@ Postgres-class backend - it relies on `FOR UPDATE SKIP LOCKED`):
 ```erlang
 %% sys.config
 {gakudan, [
-    {default_checkpointer, {gakudan_checkpointer_kura, #{repo => my_repo}}},
+    {default_checkpointer, {gakudan_checkpointer_kura, #{
+        repo => my_repo, key => {env, "GAKUDAN_CHECKPOINT_KEY"}
+    }}},
     {lease, #{
         enabled => true,
         owner_id => ~"node-a",        % default: node() + a per-boot token

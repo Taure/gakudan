@@ -17,5 +17,6 @@ fields() ->
         #kura_field{name = turn, type = integer, nullable = false},
         #kura_field{name = tool_name, type = string, nullable = false},
         #kura_field{name = data, type = binary, nullable = false},
+        #kura_field{name = mac, type = string},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].
