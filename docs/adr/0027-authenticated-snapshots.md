@@ -73,10 +73,12 @@ Results:
 
 ### Size bound
 
-`max_bytes` (default 64 MiB) is refused on save with
+`max_bytes` (default 8 MiB) is refused on save with
 `{error, {snapshot_too_large, Size}}`, and on load the blob is selected as
 `CASE WHEN length(data) <= max_bytes THEN data END`, so an inflated row is
-never read into memory and counts as tampered.
+never read into memory and counts as tampered. 8 MiB is far above a real
+snapshot (a run's transcript and config) and bounds what a resumer or a
+claiming node reads per row; a host with very long transcripts raises it.
 
 ### No key, no checkpointer
 
@@ -91,8 +93,22 @@ this closes, and an opt-out would stay switched on.
   that would mean writing a snapshot built from content it does not trust,
   and the row is left as evidence. A snapshot without a usable `config`, or
   any raise while resuming one run, is logged and skipped too.
-- `claim_runs/3` neither claims nor returns a run that does not verify, and
-  logs `gakudan_claim_unverified`.
+- `claim_runs/3` only selects rows that have a MAC, so legacy rows never
+  enter a batch. A selected row that fails verification, or fails one of the
+  rollback checks below, is quarantined in the same transaction: `owner_id`
+  becomes `!unverified` and `lease_expires_at` 9999-12-31, so no node claims
+  it again and it is logged once, at warning, as `gakudan_claim_quarantined`.
+  `data`, `mac` and `status` are not touched, so the row stays as evidence.
+  Without this the refused rows, being the oldest, filled every
+  `ORDER BY updated_at LIMIT n` batch and starved every other run. A row
+  whose blob verifies but does not decode on this node is leased for the
+  normal TTL and not returned, so another node may try it once the lease
+  lapses. To release a quarantined run after investigating it, clear
+  `owner_id` and `lease_expires_at`.
+- The resumer and the lease server refuse a snapshot whose status is
+  `completed` or `{error, _}` (`gakudan_checkpointer:resumable/1`), and
+  `[gakudan, resume, succeeded]` carries the resumed `turn` and `last_step`
+  so a run that went backwards shows up in telemetry.
 - `fork_from` fails with the load error.
 - A step record or tool result that does not verify fails the call with
   `{error, {checkpoint, Reason}}`: it is neither replayed nor re-executed.
@@ -118,17 +134,45 @@ current configuration instead of the snapshot. It does not, for two reasons.
 What the MAC does not stop is replay of an older verified snapshot of the
 same run (rolling its state back). The config does not change over a run's
 life, so a rollback cannot swap guardrails, but it can rewind the transcript
-and status. Closing it needs a counter outside the database, as the audit
-chain's head anchor does, and is left out.
+and status. Closing it fully needs a counter outside the database, as the
+audit chain's head anchor does, and is left out. Two cheap checks narrow it:
+
+- the blob's status must match the row's `status` column, or the load fails
+  with `snapshot_status_mismatch` (both are written together, so they only
+  differ when one was edited);
+- step records are append-only and a run's steps never get ahead of its
+  latest snapshot by more than the fanout that snapshot records
+  (`turn + length(fanout.agents)`). A verified step record beyond that bound
+  fails the load with `snapshot_rolled_back`. Unverified step rows beyond it
+  are ignored, but a full page (64) of them is also treated as a rollback
+  rather than read on.
+
+An attacker who rolls back the snapshot, edits the status column to match
+and deletes the later step rows is still not detected.
 
 ### Rows written before the key
 
-They have no MAC and are refused. `gakudan_checkpointer_kura:seal_legacy/1`
-is the one-off upgrade step: after deploying the key, and before resuming
-runs, it MACs every row of the three tables that has none, as it stands, in
-pages, and reports the counts and any row over `max_bytes` it skipped. It is
-trust on first use: it vouches for whatever the rows hold when it runs. There
-is no permanent opt-in to accept unauthenticated rows.
+They have no MAC and are refused. `gakudan_checkpointer_kura:seal_legacy/2`
+is a one-off upgrade step, never a fix for `snapshot_unauthenticated`: it
+turns whatever the rows hold into verified snapshots, so on a live system it
+would launder an attacker's row. It therefore:
+
+- takes an explicit list, `seal_legacy(State, #{runs := [RunId]})`, of the
+  runs in flight across the upgrade, taken from an inventory made before
+  the database could have been written by anyone else, and MACs only the
+  rows of those runs (snapshot, steps, tool results) that have none;
+- refuses with `{error, already_keyed}` once any `gakudan_runs` row has a
+  MAC, because by then the upgrade has happened and an unkeyed row was not
+  written by gakudan; `force => true` overrides this for an operator who has
+  checked the rows by hand;
+- logs every sealed row at warning (`gakudan_checkpoint_sealed`);
+- reports the counts and any row over `max_bytes` it skipped.
+
+Old and new nodes must not run together during the upgrade: an old node
+writes rows without a MAC, which the new ones refuse and which sealing would
+then have to vouch for. Stop every node, deploy the key and the new version,
+seal the inventoried runs, then start the nodes. There is no permanent
+opt-in to accept unauthenticated rows.
 
 ## Consequences
 
@@ -149,7 +193,9 @@ is no permanent opt-in to accept unauthenticated rows.
   loaded yet. In a release every module is loaded at boot; in an interactive
   shell, a resume can fail as `snapshot_undecodable` until the agent, router
   and tool modules are loaded.
-- Rolling a run back to an older snapshot of itself is not detected.
+- Rolling a run back to an older snapshot of itself is detected only when
+  the status column or a later verified step record gives it away.
+- A quarantined run stays paused until an operator clears it.
 - One more secret to manage; losing it makes every checkpoint unreadable.
 - `gakudan_key` duplicates the resolver the keyed audit chain introduced
   (ADR 0025, a separate change); whichever lands second switches

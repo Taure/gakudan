@@ -349,17 +349,17 @@ references - so every stored blob carries an HMAC-SHA256 under `key`, checked
 before anything is decoded. A row that fails is refused (`snapshot_tampered`)
 and the resumer skips it. `key` is `{env, Name}` or `{Mod, Fun}`, at least 32
 bytes (`openssl rand -base64 48`), one per deployment and separate from the
-audit key. Upgrading: after deploying the key and before runs resume,
-authenticate the rows already stored, once:
+audit key. Upgrading: stop every node, deploy the key, and authenticate the
+rows of the runs that were in flight, once, before any node starts:
 
 ```erlang
 {ok, S} = gakudan_checkpointer_kura:init(#{repo => my_repo, key => {env, "GAKUDAN_CHECKPOINT_KEY"}}),
 {ok, #{snapshot := _, step := _, tool_result := _, skipped := []}} =
-    gakudan_checkpointer_kura:seal_legacy(S).
+    gakudan_checkpointer_kura:seal_legacy(S, #{runs => InFlightRunIds}).
 ```
 
-Sealing trusts the rows as they are, so do it before anyone else could have
-written them. See
+Sealing trusts the rows as they are, so take the run list before anyone else
+could have written them. It is refused once any run row is keyed. See
 [ADR 0027](docs/adr/0027-authenticated-snapshots.md).
 
 The kura backends ship in companion libraries: add **`kura_postgres`**
