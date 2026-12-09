@@ -139,13 +139,16 @@ encoding is no longer on the verification path at all.
   is over 1 MiB, or that have no `seq`;
 - `{unverifiable, Ids}` - only with `verify/3` and `#{legacy => allow}`;
 - `{error, not_found}` - the run has no rows;
-- `{error, {too_many_rows, N}}` - only with `#{max_rows => N}`;
+- `{error, {too_many_rows, N}}` - the run has more than `max_rows` rows;
 - `{error, {read_failed, Class}}` - reading the rows raised.
 
 The MAC input is total: a column holding a value the writer never produces
 (an `inserted_at` of `infinity`, a non-integer `turn`) is encoded like any
 other value, so the row fails its MAC and is reported as tampered instead of
-crashing the walk. `max_rows` bounds how many rows one call reads.
+crashing the walk. `max_rows` bounds how many rows one call reads; it
+defaults to 100000, so a run inflated with junk rows cannot hold a caller in
+an unbounded walk, and `#{max_rows => infinity}` lifts it for a caller that
+needs every row.
 
 A chain cannot show what is missing from it. Three things leave a chain that
 verifies:
@@ -192,21 +195,25 @@ attacker cleared. If `verify/2` treated null `seq` as merely
 
 The upgrade path is trust on first use, run once as a migration:
 
-1. Before deploying the key, the operator records each existing run's row
-   count and greatest `id` somewhere the database's writers cannot reach.
+1. Before deploying the key, the operator runs
+   `gakudan_audit_kura:inventory(#{repo => Repo}, RunId)` on each existing
+   run and stores the result somewhere the database's writers cannot reach.
+   The inventory is the row count, the greatest `id`, and `digest`: the
+   SHA-256, as lowercase hex, over every row in `id` order of
+   `<<IdSize:16, Id/binary, DataSize:32, Data/binary>>`.
 2. After deploying it, they check each run with `verify/3` and
    `#{legacy => allow}`. A run of legacy rows only returns
    `{unverifiable, Ids}`; a run that returns `{tampered, Ids}` is never
    sealed.
-3. They run `gakudan_audit_kura:seal_legacy(State, RunId, #{rows => N,
-   last_id => Id})` on each run that passed.
+3. They run `gakudan_audit_kura:seal_legacy(State, RunId, Inventory)` on
+   each run that passed.
 
 In one transaction, under the same first-row lock writers take,
 `seal_legacy/3` assigns `seq` 1..N in id order and computes each row's
 `event_hash`, link and MAC over the stored bytes, so later edits are
-detected. It rolls back with `{error, {inventory_mismatch, Found}}` unless the
-rows it sealed are exactly the inventoried count ending at the inventoried
-`id`. It returns `{ok, N}`, `{error, already_keyed}` when the run has keyed
+detected. It computes the digest of the rows it seals inside the same
+transaction and rolls back with `{error, {inventory_mismatch, Found}}` unless
+the count, the last `id` and the digest all match the inventory. It returns `{ok, N}`, `{error, already_keyed}` when the run has keyed
 rows, `{error, not_found}`, `{error, {unsealable, Id}}` for a blob over 1 MiB,
 or `{error, {bad_inventory, Inventory}}`. Sealing vouches for whatever the rows
 hold at that moment.
@@ -218,7 +225,10 @@ legacy, and sealing would key the edits. `seal_legacy/3` also refuses with
 under the configured key, trying each row at `seq` 1 and at its depth along
 the stored `prev_hash` links. That catches a downgrade that left the links
 and most rows alone. One that rewrote every row and link leaves no keyed MAC
-to find; the inventory, taken before any run was keyed, is what stops it.
+to find. The inventory, taken before any run was keyed, is what stops it, and
+it has to bind content to do so: a count and a last `id` alone let through a
+downgrade that clears `seq` and `row_hash` and rewrites a `guardrail_block`
+blob into a same-size `guardrail_allow`. The digest does not.
 
 A writer that queued on the first-row lock while a run was being sealed
 looks for keyed rows again once it holds the lock, and continues the sealed
@@ -260,8 +270,9 @@ The writer does not seal on its own. If it sealed a run whose rows all lack
   `row_hash`, fed by `[gakudan, audit, appended]` or `verify/2`, closes that
   and is left to the host.
 - Sealing is trust on first use: an edit made to a legacy row before it is
-  sealed is not detected afterwards. It needs an inventory recorded before the
-  key was deployed; an operator without one cannot seal.
+  sealed is not detected afterwards. It needs an inventory (with its content
+  digest) taken before the key was deployed; an operator without one cannot
+  seal.
 - The run snapshot in `gakudan_runs` is decoded and trusted at resume; until it
   is authenticated, a writer of that table can disable guardrails and redirect
   the audit sink, so the chain's guarantee assumes the checkpoint tables are
