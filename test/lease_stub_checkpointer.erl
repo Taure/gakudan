@@ -1,9 +1,10 @@
--module(slow_claim_checkpointer).
+-module(lease_stub_checkpointer).
 -moduledoc false.
 
-%% Test double: claim_runs/3 reports itself and blocks until released;
-%% renew_leases/4 reports each call. Lets a test show renews are not queued
-%% behind a slow claim.
+%% Test double for gakudan_lease_server. With `claim => block`, claim_runs/3
+%% reports itself and blocks until released, so a test can show renews are
+%% not queued behind a slow claim. With `claim => {return, Snapshots}` it
+%% reports itself and returns them. renew_leases/4 reports each call.
 
 -behaviour(gakudan_checkpointer).
 
@@ -21,8 +22,11 @@
     renew_leases/4
 ]).
 
-init(#{report := Pid}) -> {ok, #{report => Pid}}.
+init(#{report := Pid} = Opts) -> {ok, #{report => Pid, claim => maps:get(claim, Opts, block)}}.
 
+claim_runs(#{report := Pid, claim := {return, Snapshots}}, _OwnerId, _Opts) ->
+    Pid ! {claiming, self()},
+    {ok, Snapshots};
 claim_runs(#{report := Pid}, _OwnerId, _Opts) ->
     Pid ! {claiming, self()},
     receive
