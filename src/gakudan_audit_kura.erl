@@ -34,7 +34,9 @@ UPDATE on the table is detected too.
 
 `verify/2` never decodes the blob: it hashes the stored bytes. Rows are read
 in pages of 64, and a blob over 1 MiB is never fetched, so a row an attacker
-inflated counts as tampered rather than filling memory. `list/2` verifies the
+inflated counts as tampered rather than filling memory. A row whose columns
+hold values the writer never produces counts as tampered too. `max_rows` in
+`verify/3` and `list/3` bounds how many rows a call reads. `list/2` verifies the
 chain first and only decodes a run whose every row passed, with
 `binary_to_term/2` `[safe]`; a compressed or oversized blob fails with
 `{undecodable, Id}` rather than creating atoms.
@@ -63,18 +65,28 @@ verify as tampered under a new one.
 ## Rows written before the chain was keyed
 
 They have no `seq`, and neither does a row whose `seq` someone cleared, so by
-default `verify/2` reports every row without `seq` as tampered. After deploying
-the key, run `seal_legacy/2` once for each existing run: it trusts the rows as
-they are and keys them. A run that wrote keyed rows before it was sealed
-cannot be sealed; verify it with `verify/3` and `#{legacy => allow}`, which
-reports its old rows as `{unverifiable, Ids}`.
+default `verify/2` reports every row without `seq` as tampered.
+
+Sealing is a one-off migration. Before deploying the key, record each
+existing run's row count and greatest `id` somewhere the database cannot
+change. After deploying it, check each run with `verify/3` and
+`#{legacy => allow}`, and run `seal_legacy/3` with its inventory on the runs
+that come back `{unverifiable, Ids}`: it trusts the rows as they are and keys
+them. Never seal a run that verify reports as tampered.
+
+A run that wrote keyed rows before it was sealed cannot be sealed; verify it
+with `verify/3` and `#{legacy => allow}`, which reports its old rows as
+`{unverifiable, Ids}`. `list/3` with `#{legacy => allow}` decodes those rows
+too, unauthenticated: anyone with UPDATE on the table can have written them.
 
 ## Concurrency
 
 Writes for a run queue on a `FOR UPDATE` lock of the run's first row, then
 read and authenticate the chain head. A unique index on `(run_id, seq)` turns
 any writer that still chains off a stale head (two first writes racing, say)
-into a conflict, and the write is retried against the new head. See
+into a conflict, and the write is retried against the new head. An append
+refused because the head row fails its MAC returns
+`{error, chain_head_tampered}` and emits `[gakudan, audit, chain_broken]`. See
 [ADR 0025](docs/adr/0025-keyed-audit-chain.md).
 """.
 
@@ -83,7 +95,7 @@ into a conflict, and the write is retried against the new head. See
 -include_lib("kura/include/kura.hrl").
 
 -export([init/1, record/2]).
--export([list/2, list/3, verify/2, verify/3, seal_legacy/2]).
+-export([list/2, list/3, verify/2, verify/3, seal_legacy/3]).
 
 -ifdef(TEST).
 -export([
@@ -96,11 +108,12 @@ into a conflict, and the write is retried against the new head. See
 ]).
 -endif.
 
--export_type([state/0, key_ref/0, opts/0, summary/0]).
+-export_type([state/0, key_ref/0, opts/0, summary/0, inventory/0]).
 
 -type key_ref() :: {env, string() | binary()} | {module(), atom()}.
 -type state() :: #{repo := module(), key := key_ref()}.
--type opts() :: #{legacy => deny | allow}.
+-type opts() :: #{legacy => deny | allow, max_rows => pos_integer()}.
+-type inventory() :: #{rows := pos_integer(), last_id := binary()}.
 -type summary() :: #{rows := pos_integer(), head := binary()}.
 
 -define(MIN_KEY_BYTES, 32).
@@ -148,6 +161,11 @@ appended(RunId, {ok, {Seq, Mac}}) ->
         [gakudan, audit, appended], #{seq => Seq}, #{run_id => RunId, row_hash => Mac}
     ),
     ok;
+appended(RunId, {error, chain_head_tampered} = Err) ->
+    telemetry:execute(
+        [gakudan, audit, chain_broken], #{}, #{run_id => RunId, reason => chain_head_tampered}
+    ),
+    Err;
 appended(_RunId, {error, _} = Err) ->
     Err.
 
@@ -232,7 +250,7 @@ unwrap({error, _} = Err) -> throw({?MODULE, Err}).
 %% serialises writers anyway.
 head(Repo, Key, RunId) ->
     case kura_repo_worker:all(Repo, locked(first_keyed(RunId))) of
-        {ok, []} -> legacy_head(Repo, RunId);
+        {ok, []} -> legacy_head(Repo, Key, RunId);
         {ok, _} -> keyed_head(Repo, Key, RunId);
         {error, _} = Err -> Err
     end.
@@ -252,16 +270,26 @@ keyed_head(Repo, Key, RunId) ->
             Err
     end.
 
-legacy_head(Repo, RunId) ->
+%% A run with no keyed rows locks its first row instead. seal_legacy/3 holds
+%% that lock while it keys the rows, so once the lock is granted the run may
+%% have become keyed: look again before continuing from the legacy tail.
+legacy_head(Repo, Key, RunId) ->
     case kura_repo_worker:all(Repo, locked(first_row(RunId))) of
+        {ok, []} -> {ok, {genesis(), 1}};
+        {ok, _} -> legacy_tail(Repo, Key, RunId);
+        {error, _} = Err -> Err
+    end.
+
+legacy_tail(Repo, Key, RunId) ->
+    case kura_repo_worker:all(Repo, first_keyed(RunId)) of
         {ok, []} ->
-            {ok, {genesis(), 1}};
-        {ok, _} ->
             case kura_repo_worker:all(Repo, last_legacy(RunId)) of
                 {ok, [Row]} -> {ok, {tail_hash(Row), 1}};
                 {ok, []} -> {error, chain_head_missing};
                 {error, _} = Err -> Err
             end;
+        {ok, _} ->
+            keyed_head(Repo, Key, RunId);
         {error, _} = Err ->
             Err
     end.
@@ -269,53 +297,135 @@ legacy_head(Repo, RunId) ->
 -doc """
 Key the rows a run wrote before the chain was keyed, trusting them as they are.
 
-Run it once per existing run after deploying the key, before the run writes
-again. In one transaction, under the same lock writers take, it gives the
-run's rows `seq` 1..N in id order and computes their content hashes, links and
-MACs. Returns the number of rows sealed, `{error, already_keyed}` when the run
-already has keyed rows, `{error, not_found}` for a run with no rows, and
-`{error, {unsealable, Id}}` for a row whose blob is over 1 MiB.
+A one-off migration step, run once per existing run after deploying the key
+and before the run writes again. `Inventory` is the run's row count and
+greatest `id`, recorded out of band before the key was deployed (from a
+backup, or a query run at upgrade time). In one transaction, under the same
+lock writers take, it gives the run's rows `seq` 1..N in id order and
+computes their content hashes, links and MACs, and rolls all of it back
+unless the rows it sealed match the inventory.
+
+Returns the number of rows sealed, or:
+
+- `{error, {inventory_mismatch, #{rows := N, last_id := Id}}}` - what the
+  run holds now differs from the inventory;
+- `{error, {previously_keyed, Id}}` - a row's `row_hash` is a MAC under the
+  configured key, so the run was keyed and has had its `seq` cleared;
+- `{error, already_keyed}` - the run has keyed rows;
+- `{error, not_found}` - the run has no rows;
+- `{error, {unsealable, Id}}` - a row's blob is over 1 MiB;
+- `{error, {bad_inventory, Inventory}}`.
+
+The keyed-MAC check tries each row at `seq` 1 and at its depth along the
+stored `prev_hash` links. It catches a run whose `seq` was cleared and whose
+rows were otherwise left alone; a run rewritten end to end, links included,
+has no keyed MAC left to find. That is what the inventory is for.
 
 Sealing vouches for whatever the rows hold at the time: an edit made before
-it is not detected afterwards.
+it is not detected afterwards. Never seal a run that `verify/3` with
+`#{legacy => allow}` reports as tampered.
 """.
--spec seal_legacy(state(), gakudan:run_id()) -> {ok, pos_integer()} | {error, term()}.
-seal_legacy(#{repo := Repo, key := Ref}, RunId) ->
+-spec seal_legacy(state(), gakudan:run_id(), inventory()) ->
+    {ok, pos_integer()} | {error, term()}.
+seal_legacy(#{repo := Repo, key := Ref}, RunId, #{rows := N, last_id := LastId}) when
+    is_integer(N), N > 0, is_binary(LastId)
+->
     case resolve(Ref) of
-        {ok, Key} -> transact(Repo, fun() -> seal(Repo, Key, RunId) end);
+        {ok, Key} -> transact(Repo, fun() -> seal(Repo, Key, RunId, {N, LastId}) end);
         {error, _} = Err -> Err
-    end.
+    end;
+seal_legacy(_State, _RunId, Inventory) ->
+    {error, {bad_inventory, Inventory}}.
 
-seal(Repo, Key, RunId) ->
+seal(Repo, Key, RunId, Inventory) ->
     case unwrap(kura_repo_worker:all(Repo, locked(first_row(RunId)))) of
         [] ->
             throw({?MODULE, {error, not_found}});
         [_] ->
             case unwrap(kura_repo_worker:all(Repo, first_keyed(RunId))) of
-                [] -> {done, seal_pages(Repo, Key, RunId, start, genesis(), 1)};
-                [_] -> throw({?MODULE, {error, already_keyed}})
+                [] ->
+                    Acc = #{
+                        repo => Repo,
+                        key => Key,
+                        links => links(Repo, RunId, start, #{}),
+                        depths => #{},
+                        prev => genesis(),
+                        seq => 1,
+                        last => undefined
+                    },
+                    {done, inventoried(seal_pages(RunId, start, Acc), Inventory)};
+                [_] ->
+                    throw({?MODULE, {error, already_keyed}})
             end
     end.
 
-seal_pages(Repo, Key, RunId, Cursor, Prev, Seq) ->
-    Rows = unwrap(kura_repo_worker:all(Repo, page(RunId, legacy, Cursor))),
-    {Prev1, Seq1} = seal_rows(Repo, Key, Rows, Prev, Seq),
+inventoried(#{seq := Next, last := Id}, {N, Id}) when Next =:= N + 1 ->
+    N;
+inventoried(#{seq := Next, last := Id}, _Inventory) ->
+    throw({?MODULE, {error, {inventory_mismatch, #{rows => Next - 1, last_id => Id}}}}).
+
+links(Repo, RunId, Cursor, Acc) ->
+    Rows = unwrap(kura_repo_worker:all(Repo, page(RunId, legacy, Cursor, no_data))),
+    Links = maps:merge(
+        Acc,
+        #{
+            H => P
+         || #{row_hash := H, prev_hash := P} <- Rows, is_binary(H), is_binary(P)
+        }
+    ),
     case length(Rows) < ?PAGE of
-        true -> Seq1 - 1;
-        false -> seal_pages(Repo, Key, RunId, cursor(legacy, lists:last(Rows)), Prev1, Seq1)
+        true -> Links;
+        false -> links(Repo, RunId, cursor(legacy, lists:last(Rows)), Links)
     end.
 
-seal_rows(_Repo, _Key, [], Prev, Seq) ->
-    {Prev, Seq};
-seal_rows(Repo, Key, [#{data := Data} = Row | Rest], Prev, Seq) when is_binary(Data) ->
+seal_pages(RunId, Cursor, #{repo := Repo} = Acc) ->
+    Rows = unwrap(kura_repo_worker:all(Repo, page(RunId, legacy, Cursor))),
+    Acc1 = seal_rows(Rows, Acc),
+    case length(Rows) < ?PAGE of
+        true -> Acc1;
+        false -> seal_pages(RunId, cursor(legacy, lists:last(Rows)), Acc1)
+    end.
+
+seal_rows([], Acc) ->
+    Acc;
+seal_rows([#{id := Id, data := Data} = Row | Rest], Acc) when is_binary(Data) ->
+    #{repo := Repo, key := Key, links := Links, depths := Depths, prev := Prev, seq := Seq} = Acc,
+    {Depth, Depths1} = depth(maps:get(row_hash, Row, undefined), Links, Depths),
+    case previously_keyed(Key, Row, lists:usort([1, Depth])) of
+        true -> throw({?MODULE, {error, {previously_keyed, Id}}});
+        false -> ok
+    end,
     Changes0 = #{seq => Seq, event_hash => content_hash(Data), prev_hash => Prev},
     Mac = row_mac(Key, maps:merge(Row, Changes0)),
     Changes = Changes0#{row_hash => Mac},
     CS = kura_changeset:cast(gakudan_audit_schema, Row, Changes, maps:keys(Changes)),
     _ = unwrap(kura_repo_worker:update(Repo, CS)),
-    seal_rows(Repo, Key, Rest, Mac, Seq + 1);
-seal_rows(_Repo, _Key, [Row | _], _Prev, _Seq) ->
+    seal_rows(Rest, Acc#{depths := Depths1, prev := Mac, seq := Seq + 1, last := Id});
+seal_rows([Row | _], _Acc) ->
     throw({?MODULE, {error, {unsealable, maps:get(id, Row, undefined)}}}).
+
+previously_keyed(Key, #{row_hash := Mac} = Row, Seqs) when is_binary(Mac) ->
+    lists:any(fun(Seq) -> equal(Mac, row_mac(Key, Row#{seq => Seq})) end, Seqs);
+previously_keyed(_Key, _Row, _Seqs) ->
+    false.
+
+%% How many rows a row_hash sits behind along the stored prev_hash links, with
+%% a step budget so a linked cycle cannot loop.
+depth(Hash, Links, Depths) ->
+    depth(Hash, Links, Depths, map_size(Links)).
+
+depth(_Hash, _Links, Depths, 0) ->
+    {0, Depths};
+depth(Hash, Links, Depths, Budget) ->
+    case {Depths, Links} of
+        {#{Hash := D}, _} ->
+            {D, Depths};
+        {_, #{Hash := Prev}} ->
+            {D, Depths1} = depth(Prev, Links, Depths, Budget - 1),
+            {D + 1, Depths1#{Hash => D + 1}};
+        _ ->
+            {0, Depths}
+    end.
 
 -doc "All audit events for a run, in write order. See `list/3`.".
 -spec list(state(), gakudan:run_id()) -> {ok, [gakudan_audit:event()]} | {error, term()}.
@@ -327,7 +437,9 @@ All audit events for a run, in write order, decoded only once every row has
 verified. Fails with `{tampered, Ids}` as `verify/3` would, and with
 `{undecodable, Id}` on an intact blob that is not a map or names an atom this
 node does not have. With `#{legacy => allow}` rows without `seq` are decoded
-too, unauthenticated. A run with no rows gives `{ok, []}`.
+too, unauthenticated. With `#{max_rows => N}` a run of more than N rows fails
+with `{too_many_rows, N}` before anything is decoded. A run with no rows gives
+`{ok, []}`.
 """.
 -spec list(state(), gakudan:run_id(), opts()) ->
     {ok, [gakudan_audit:event()]} | {error, term()}.
@@ -384,7 +496,8 @@ Walk a run's chain with the configured key.
 - `{unverifiable, Ids}` - only with `#{legacy => allow}`: the rows without
   `seq`, when every keyed row is intact.
 - `{error, not_found}` - the run has no rows.
-- `{error, {read_failed, Class}}` - the rows could not be read.
+- `{error, {too_many_rows, N}}` - with `#{max_rows => N}`, the run has more.
+- `{error, {read_failed, Class}}` - reading the rows raised.
 """.
 -spec verify(state(), gakudan:run_id(), opts()) ->
     {ok, summary()} | {tampered, [binary()]} | {unverifiable, [binary()]} | {error, term()}.
@@ -400,15 +513,13 @@ verify(#{repo := Repo, key := Ref}, RunId, Opts) ->
 scan(Repo, Ref, RunId, Opts, Mode) ->
     case resolve(Ref) of
         {ok, Key} ->
-            Acc = acc(Key, Mode, legacy_policy(Opts)),
-            try walk(Repo, RunId, legacy, start, Acc) of
-                {ok, Legacy} ->
-                    case walk(Repo, RunId, keyed, start, Legacy) of
-                        {ok, Done} -> {ok, result(Done)};
-                        {error, _} = Err -> Err
-                    end;
-                {error, _} = Err ->
-                    Err
+            Acc = acc(Key, Mode, Opts),
+            try
+                maybe
+                    {ok, Legacy} ?= walk(Repo, RunId, legacy, start, Acc),
+                    {ok, Done} ?= walk(Repo, RunId, keyed, start, Legacy),
+                    {ok, result(Done)}
+                end
             catch
                 Class:_ -> {error, {read_failed, Class}}
             end;
@@ -416,11 +527,12 @@ scan(Repo, Ref, RunId, Opts, Mode) ->
             Err
     end.
 
-acc(Key, Mode, Policy) ->
+acc(Key, Mode, Opts) ->
     #{
         key => Key,
         mode => Mode,
-        legacy_policy => Policy,
+        legacy_policy => legacy_policy(Opts),
+        max_rows => maps:get(max_rows, Opts, infinity),
         prev => genesis(),
         count => 0,
         bad => [],
@@ -439,10 +551,13 @@ result(#{legacy_policy := allow, legacy_ids := Legacy, bad := Bad} = Acc) ->
 walk(Repo, RunId, Kind, Cursor, Acc) ->
     case kura_repo_worker:all(Repo, page(RunId, Kind, Cursor)) of
         {ok, Rows} when is_list(Rows) ->
-            Acc1 = steps(Kind, Rows, Acc),
-            case length(Rows) < ?PAGE of
-                true -> {ok, Acc1};
-                false -> walk(Repo, RunId, Kind, cursor(Kind, lists:last(Rows)), Acc1)
+            case steps(Kind, Rows, Acc) of
+                #{count := N, max_rows := Max} when is_integer(Max), N > Max ->
+                    {error, {too_many_rows, Max}};
+                Acc1 when length(Rows) < ?PAGE ->
+                    {ok, Acc1};
+                Acc1 ->
+                    walk(Repo, RunId, Kind, cursor(Kind, lists:last(Rows)), Acc1)
             end;
         {error, _} = Err ->
             Err
@@ -467,8 +582,11 @@ keep(Row, #{mode := list, bad := [], rows := Rows} = Acc) -> Acc#{rows := [Row |
 keep(_Row, Acc) -> Acc.
 
 page(RunId, Kind, Cursor) ->
+    page(RunId, Kind, Cursor, data).
+
+page(RunId, Kind, Cursor, Columns) ->
     Q = after_cursor(by_kind(RunId, Kind), Kind, Cursor),
-    kura_query:limit(kura_query:select_expr(order(Q, Kind), columns(data)), ?PAGE).
+    kura_query:limit(kura_query:select_expr(order(Q, Kind), columns(Columns)), ?PAGE).
 
 after_cursor(Q, _Kind, start) ->
     Q;
@@ -517,7 +635,7 @@ columns(data) -> [{data, ?DATA} | columns(no_data)].
 
 -ifdef(TEST).
 tampered_rows(Key, Rows) ->
-    #{bad := Bad} = steps(keyed, Rows, acc(Key, verify, deny)),
+    #{bad := Bad} = steps(keyed, Rows, acc(Key, verify, #{})),
     lists:reverse(Bad).
 -endif.
 
@@ -603,9 +721,12 @@ mac_value(Field, Row) ->
 
 field(B) when is_binary(B) -> [<<1, (byte_size(B)):32>>, B];
 field(I) when is_integer(I) -> field_int(integer_to_binary(I));
-field(undefined) -> <<0>>.
+field(undefined) -> <<0>>;
+field(Other) -> field_term(term_to_binary(Other, [deterministic])).
 
 field_int(B) -> [<<2, (byte_size(B)):32>>, B].
+
+field_term(B) -> [<<3, (byte_size(B)):32>>, B].
 
 new_id(Ts) ->
     Bytes = crypto:strong_rand_bytes(8),

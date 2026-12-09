@@ -112,9 +112,16 @@ oversized_or_missing_data_is_flagged_test() ->
     [R1, R2] = chain([event(), event(#{type => run_stopped})]),
     ?assertEqual([id(R2)], gakudan_audit_kura:tampered_rows(key(), [R1, R2#{data => undefined}])).
 
-mac_refuses_unexpected_field_values_test() ->
+unexpected_field_values_are_flagged_test() ->
     [R1] = chain([event()]),
-    ?assertError(function_clause, gakudan_audit_kura:row_mac(key(), R1#{turn => not_an_integer})).
+    Mac = gakudan_audit_kura:row_mac(key(), R1),
+    [
+        ?assertNotEqual(Mac, gakudan_audit_kura:row_mac(key(), R1#{F => V}))
+     || {F, V} <- [{turn, ~"1"}, {turn, one}, {inserted_at, infinity}, {seq, 1.0}]
+    ],
+    ?assertEqual(
+        [id(R1)], gakudan_audit_kura:tampered_rows(key(), [R1#{inserted_at => infinity}])
+    ).
 
 only_the_seq_index_conflict_is_retried_test() ->
     ?assert(gakudan_audit_kura:retryable([{run_id, ~"has already been taken"}])),

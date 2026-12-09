@@ -2,7 +2,7 @@
 -moduledoc false.
 -behaviour(kura_repo).
 
--export([otp_app/0, start/0]).
+-export([otp_app/0, start/0, setup/0, wait_for_db/1, reset_schema/0, truncate_all/0]).
 -export([
     all/1,
     get/2,
@@ -40,6 +40,15 @@ start() ->
     }),
     kura_repo_worker:start(?MODULE).
 
+setup() ->
+    {ok, _} = application:ensure_all_started(kura),
+    {ok, _} = application:ensure_all_started(kura_postgres),
+    ok = start(),
+    case wait_for_db(15) of
+        true -> reset_schema();
+        false -> error(postgres_unreachable)
+    end.
+
 env(Name, Default) ->
     case os:getenv(binary_to_list(Name)) of
         false -> Default;
@@ -72,3 +81,65 @@ transaction(Fun) -> kura_repo_worker:transaction(?MODULE, Fun).
 multi(Multi) -> kura_repo_worker:multi(?MODULE, Multi).
 preload(Schema, Records, Assocs) -> kura_repo_worker:preload(?MODULE, Schema, Records, Assocs).
 query(SQL, Params) -> kura_repo_worker:query(?MODULE, SQL, Params).
+
+%% Wait for the database to accept queries (it may still be starting in CI),
+%% so a slow container never turns into a false skip.
+wait_for_db(0) ->
+    db_reachable();
+wait_for_db(N) ->
+    case db_reachable() of
+        true ->
+            true;
+        false ->
+            timer:sleep(1000),
+            wait_for_db(N - 1)
+    end.
+
+db_reachable() ->
+    try kura_db:query(?MODULE, ~"SELECT 1", []) of
+        #{} -> true;
+        _ -> false
+    catch
+        _:_ -> false
+    end.
+
+reset_schema() ->
+    _ = kura_db:query(
+        ?MODULE,
+        ~"DROP TABLE IF EXISTS gakudan_audit, gakudan_steps, gakudan_tool_results, gakudan_runs, schema_migrations CASCADE",
+        []
+    ),
+    apply_migrations().
+
+truncate_all() ->
+    _ = kura_db:query(
+        ?MODULE,
+        ~"TRUNCATE gakudan_audit, gakudan_steps, gakudan_tool_results, gakudan_runs",
+        []
+    ),
+    ok.
+
+apply_migrations() ->
+    lists:foreach(
+        fun({_Version, Module}) ->
+            lists:foreach(
+                fun(Op) ->
+                    SQL = kura_migrator:compile_operation(?MODULE, Op),
+                    #{} = kura_db:query(?MODULE, SQL, [])
+                end,
+                Module:up()
+            )
+        end,
+        migration_modules()
+    ).
+
+migration_modules() ->
+    _ = application:load(gakudan),
+    {ok, Modules} = application:get_key(gakudan, modules),
+    lists:sort(lists:filtermap(fun migration_version/1, Modules)).
+
+migration_version(Module) ->
+    case re:run(atom_to_list(Module), "^m([0-9]{14})_", [{capture, [1], list}]) of
+        {match, [Version]} -> {true, {list_to_integer(Version), Module}};
+        nomatch -> false
+    end.
