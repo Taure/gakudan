@@ -428,16 +428,36 @@ intervened. Configure a sink and attach an actor:
 {ok, _Pid, RunId} = gakudan:start_run(#{
     agents => [...], router => ..., llm => ...,
     actor => #{id => ~"u_123", tenant => ~"team_payments"},
-    audit => {gakudan_audit_kura, #{repo => my_repo, on_error => fail_closed}}
+    audit => {gakudan_audit_kura, #{
+        repo => my_repo,
+        key => {env, "GAKUDAN_AUDIT_KEY"},
+        on_error => fail_closed
+    }}
 }).
 ```
 
 The default `gakudan_audit_kura` sink writes one append-only row per event
 (any kura backend), lifting `actor.id` and `actor.tenant` into their own
-columns and hashing each row into a per-run chain. The chain is unkeyed and
-stored alongside the data it protects, so it detects corruption and casual
-tampering, not an attacker with write access - see `m:gakudan_audit_kura` and
-issue #68. Events covered:
+columns and chaining each run's rows with HMAC-SHA256 under a key the
+database never holds (at least 32 bytes, given by reference as
+`{env, Name}` or `{Mod, Fun}`; there is no unkeyed mode). Generate the key
+with `openssl rand -base64 48` and use one per deployment. `verify/2` returns
+`{ok, #{rows => N, head => RowHash}}` or `{tampered, Ids}`, and `list/2` only
+decodes a run that verifies. The chain proves content and order, not
+completeness: record each run's row count and head (every append emits
+`[gakudan, audit, appended]`) outside the database to catch deletes at the
+end of a run.
+
+Upgrading from a sink without a key: rows written before it have no `seq` and
+verify as tampered. Before deploying the key, take each existing run's
+`gakudan_audit_kura:inventory(#{repo => Repo}, RunId)` (row count, greatest
+`id` and a SHA-256 over every row) and keep it outside the database. After
+deploying the key, run `gakudan_audit_kura:seal_legacy(State, RunId, Inventory)`
+once for each existing run that `verify(State, RunId, #{legacy => allow})`
+reports as `{unverifiable, Ids}`, never on one it reports as tampered. A run
+that already wrote keyed rows can only be checked with that `legacy => allow`
+call, which reports its old rows as `{unverifiable, Ids}`. See `m:gakudan_audit_kura` and
+[ADR 0025](docs/adr/0025-keyed-audit-chain.md). Events covered:
 `run_started`, `run_resumed`, `run_interrupted`, `run_stopped`, and every
 guardrail decision (`guardrail_allow` / `guardrail_transform` /
 `guardrail_block`). `on_error` is `log` (warn and continue) or
