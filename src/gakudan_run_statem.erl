@@ -183,7 +183,18 @@ handle_event(internal, finish_init, initialising, Data) ->
             emit_run_start(Data2),
             emit_audit(Data2, run_started, #{mode => fresh}),
             save_snapshot(idle, Data2),
-            {next_state, idle, Data2}
+            {next_state, idle, Data2};
+        {error, Reason} ->
+            %% A snapshot is there but cannot be trusted. Starting fresh would
+            %% overwrite it, so stop the run and leave the row as evidence.
+            ?LOG_WARNING(#{
+                msg => "run snapshot refused on restart; stopping without writing",
+                run_id => Data1#data.run_id,
+                reason => Reason
+            }),
+            Data2 = Data1#data{stopped = {snapshot_refused, Reason}},
+            stop_run_async(Data2, ~"snapshot-refused teardown failed"),
+            {keep_state, Data2}
     end;
 handle_event(internal, {finish_resume, PriorState, Restore}, initialising, Data) ->
     Data1 = register_children(Data),
@@ -327,6 +338,7 @@ terminate(Reason, State, Data) ->
         %% Lost-lease teardown: the new owner holds the run; writing here would
         %% be refused anyway. Do not touch the store.
         {lease_lost, _} -> ok;
+        {{snapshot_refused, _}, _} -> ok;
         {_, awaiting_human} -> ok;
         _ -> save_snapshot(snapshot_status(StopReason), Data)
     end,
@@ -533,8 +545,10 @@ load_active_snapshot(#data{checkpointer = Handle, run_id = RunId}) ->
                 true -> {ok, Snapshot};
                 false -> none
             end;
-        {error, _} ->
-            none
+        {error, not_found} ->
+            none;
+        {error, _} = Err ->
+            Err
     end.
 
 is_active(running) -> true;
