@@ -39,6 +39,13 @@ it is safe to run without Docker. Connection is overridable via
     audit_tampered_head_refuses_append/1,
     audit_append_emits_telemetry/1,
     audit_long_chain_pages/1,
+    audit_unexpected_column_value_is_tampered/1,
+    audit_read_failed/1,
+    audit_max_rows/1,
+    audit_seal_refuses_previously_keyed/1,
+    audit_seal_checks_inventory/1,
+    audit_write_during_seal/1,
+
     resumer_respawns_active_run/1,
     lease_claim_and_contention/1,
     lease_expiry_reclaim/1,
@@ -75,6 +82,13 @@ all() ->
         audit_tampered_head_refuses_append,
         audit_append_emits_telemetry,
         audit_long_chain_pages,
+        audit_unexpected_column_value_is_tampered,
+        audit_read_failed,
+        audit_max_rows,
+        audit_seal_refuses_previously_keyed,
+        audit_seal_checks_inventory,
+        audit_write_during_seal,
+
         resumer_respawns_active_run,
         lease_claim_and_contention,
         lease_expiry_reclaim,
@@ -92,9 +106,9 @@ init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(kura),
     {ok, _} = application:ensure_all_started(kura_postgres),
     ok = gakudan_test_repo:start(),
-    case wait_for_db(15) of
+    case gakudan_test_repo:wait_for_db(15) of
         true ->
-            reset_schema(),
+            gakudan_test_repo:reset_schema(),
             Config;
         false ->
             {skip, postgres_unreachable}
@@ -105,7 +119,7 @@ end_per_suite(_Config) ->
     ok.
 
 init_per_testcase(_Case, Config) ->
-    truncate_all(),
+    gakudan_test_repo:truncate_all(),
     Config.
 
 end_per_testcase(_Case, _Config) ->
@@ -297,7 +311,7 @@ audit_malicious_data_no_atom_leak(_Config) ->
     #{command := update} = kura_db:query(
         ?REPO,
         ~"UPDATE gakudan_audit SET data = $1 WHERE run_id = $2 AND type = 'guardrail_allow'",
-        [poison(20_000), RunId]
+        [audit_poison(20_000), RunId]
     ),
     Before = erlang:system_info(atom_count),
     {tampered, [Id]} = gakudan_audit_kura:verify(S, RunId),
@@ -344,7 +358,8 @@ audit_sealed_legacy_run_verifies(_Config) ->
     Ids = [~"aud-0000000000001-b", ~"aud-0000000000001-a", ~"aud-0000000000002-c"],
     [insert_legacy(RunId, Id) || Id <- Ids],
     ?assertMatch({tampered, [_, _, _]}, gakudan_audit_kura:verify(S, RunId)),
-    ?assertEqual({ok, 3}, gakudan_audit_kura:seal_legacy(S, RunId)),
+    Inventory = #{rows => 3, last_id => ~"aud-0000000000002-c"},
+    ?assertEqual({ok, 3}, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)),
     ?assertMatch({ok, #{rows := 3}}, gakudan_audit_kura:verify(S, RunId)),
     ok = gakudan_audit_kura:record(S, audit_event(run_resumed, RunId)),
     ?assertMatch({ok, #{rows := 4}}, gakudan_audit_kura:verify(S, RunId)),
@@ -352,15 +367,16 @@ audit_sealed_legacy_run_verifies(_Config) ->
         ?REPO, ~"SELECT id, seq FROM gakudan_audit WHERE run_id = $1 ORDER BY seq", [RunId]
     ),
     ?assertEqual(lists:sort(Ids), [Id || #{id := Id} <- lists:sublist(Seqs, 3)]),
-    ?assertEqual({error, already_keyed}, gakudan_audit_kura:seal_legacy(S, RunId)).
+    ?assertEqual({error, already_keyed}, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)).
 
 audit_seal_refuses_keyed_run(_Config) ->
     S = audit_sink(),
     RunId = ~"run-audit-seal-keyed",
-    ?assertEqual({error, not_found}, gakudan_audit_kura:seal_legacy(S, RunId)),
+    Inventory = #{rows => 1, last_id => ~"aud-0000000000001-legacy"},
+    ?assertEqual({error, not_found}, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)),
     insert_legacy(RunId, ~"aud-0000000000001-legacy"),
     ok = gakudan_audit_kura:record(S, audit_event(run_resumed, RunId)),
-    ?assertEqual({error, already_keyed}, gakudan_audit_kura:seal_legacy(S, RunId)).
+    ?assertEqual({error, already_keyed}, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)).
 
 audit_concurrent_first_writes(_Config) ->
     S = audit_sink(),
@@ -418,10 +434,27 @@ audit_tampered_head_refuses_append(_Config) ->
         ~"UPDATE gakudan_audit SET type = 'guardrail_allow' WHERE run_id = $1 AND seq = 4",
         [RunId]
     ),
-    ?assertEqual(
-        {error, chain_head_tampered},
-        gakudan_audit_kura:record(S, audit_event(run_resumed, RunId))
-    ).
+    Ref = make_ref(),
+    Parent = self(),
+    ok = telemetry:attach(
+        {?MODULE, Ref},
+        [gakudan, audit, chain_broken],
+        fun(_Event, _Measurements, Meta, _) -> Parent ! {Ref, Meta} end,
+        undefined
+    ),
+    try
+        ?assertEqual(
+            {error, chain_head_tampered},
+            gakudan_audit_kura:record(S, audit_event(run_resumed, RunId))
+        ),
+        receive
+            {Ref, Meta} ->
+                ?assertEqual(#{run_id => RunId, reason => chain_head_tampered}, Meta)
+        after 5_000 -> ct:fail(no_chain_broken_event)
+        end
+    after
+        telemetry:detach({?MODULE, Ref})
+    end.
 
 audit_append_emits_telemetry(_Config) ->
     S = audit_sink(),
@@ -467,6 +500,133 @@ audit_long_chain_pages(_Config) ->
     ),
     ?assertMatch({tampered, [_]}, gakudan_audit_kura:verify(S, RunId)).
 
+audit_unexpected_column_value_is_tampered(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-infinity",
+    [ok = gakudan_audit_kura:record(S, audit_event(T, RunId)) || T <- chain_types()],
+    #{command := update} = kura_db:query(
+        ?REPO,
+        ~"UPDATE gakudan_audit SET inserted_at = 'infinity' WHERE run_id = $1 AND type = $2",
+        [RunId, ~"guardrail_allow"]
+    ),
+    ?assertMatch({tampered, [_]}, gakudan_audit_kura:verify(S, RunId)),
+    ?assertMatch({error, {tampered, [_]}}, gakudan_audit_kura:list(S, RunId)).
+
+audit_read_failed(_Config) ->
+    S = (audit_sink())#{repo => gakudan_no_such_repo},
+    ?assertMatch({error, {read_failed, error}}, gakudan_audit_kura:verify(S, ~"run-audit-x")),
+    ?assertMatch({error, {read_failed, error}}, gakudan_audit_kura:list(S, ~"run-audit-x")).
+
+audit_max_rows(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-max-rows",
+    [
+        ok = gakudan_audit_kura:record(S, (audit_event(guardrail_allow, RunId))#{turn => T})
+     || T <- lists:seq(1, 70)
+    ],
+    ?assertMatch({ok, #{rows := 70}}, gakudan_audit_kura:verify(S, RunId, #{max_rows => 70})),
+    ?assertEqual(
+        {error, {too_many_rows, 69}}, gakudan_audit_kura:verify(S, RunId, #{max_rows => 69})
+    ),
+    ?assertEqual(
+        {error, {too_many_rows, 10}}, gakudan_audit_kura:list(S, RunId, #{max_rows => 10})
+    ),
+    ?assertMatch({ok, [_ | _]}, gakudan_audit_kura:list(S, RunId, #{max_rows => 70})).
+
+audit_seal_refuses_previously_keyed(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-downgraded",
+    [ok = gakudan_audit_kura:record(S, audit_event(T, RunId)) || T <- chain_types()],
+    #{rows := Rows} = kura_db:query(
+        ?REPO, ~"SELECT id FROM gakudan_audit WHERE run_id = $1 ORDER BY seq", [RunId]
+    ),
+    [First | _] = Ids = [Id || #{id := Id} <- Rows],
+    Inventory = #{rows => 4, last_id => lists:max(Ids)},
+    #{command := update} = kura_db:query(
+        ?REPO, ~"UPDATE gakudan_audit SET seq = NULL WHERE run_id = $1", [RunId]
+    ),
+    {error, {previously_keyed, Keyed}} = gakudan_audit_kura:seal_legacy(S, RunId, Inventory),
+    ?assert(lists:member(Keyed, Ids)),
+    %% With the first row edited too, the second still carries its keyed MAC.
+    #{command := update} = kura_db:query(
+        ?REPO, ~"UPDATE gakudan_audit SET turn = 9 WHERE id = $1", [First]
+    ),
+    {error, {previously_keyed, Other}} = gakudan_audit_kura:seal_legacy(S, RunId, Inventory),
+    ?assertNotEqual(First, Other),
+    ?assertMatch(
+        {unverifiable, [_, _, _, _]}, gakudan_audit_kura:verify(S, RunId, #{legacy => allow})
+    ).
+
+audit_seal_checks_inventory(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-inventory",
+    Ids = [~"aud-0000000000001-a", ~"aud-0000000000002-b"],
+    [insert_legacy(RunId, Id) || Id <- Ids],
+    ?assertEqual(
+        {error, {inventory_mismatch, #{rows => 2, last_id => ~"aud-0000000000002-b"}}},
+        gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 3, last_id => ~"aud-0000000000002-b"})
+    ),
+    ?assertEqual(
+        {error, {inventory_mismatch, #{rows => 2, last_id => ~"aud-0000000000002-b"}}},
+        gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 2, last_id => ~"aud-0000000000001-a"})
+    ),
+    ?assertMatch({tampered, [_, _]}, gakudan_audit_kura:verify(S, RunId)),
+    ?assertMatch(
+        {error, {bad_inventory, _}}, gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 2})
+    ),
+    ?assertEqual(
+        {ok, 2},
+        gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 2, last_id => ~"aud-0000000000002-b"})
+    ).
+
+audit_write_during_seal(_Config) ->
+    S = audit_sink(),
+    RunId = ~"run-audit-seal-race",
+    N = 3000,
+    #{command := insert} = kura_db:query(
+        ?REPO,
+        ~"""
+        INSERT INTO gakudan_audit (id, run_id, type, data, event_hash, prev_hash, row_hash,
+        inserted_at)
+        SELECT 'aud-' || lpad(g::text, 13, '0') || '-legacy', $1, 'run_started', $2, 'h',
+        'genesis', 'legacy-tail', now() FROM generate_series(1, $3) AS g
+        """,
+        [RunId, term_to_binary(audit_event(run_started, RunId)), N]
+    ),
+    Inventory = #{rows => N, last_id => iolist_to_binary(io_lib:format("aud-~13..0b-legacy", [N]))},
+    Parent = self(),
+    Sealer = spawn_link(fun() ->
+        Parent ! {sealed, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)}
+    end),
+    ok = wait_for_lock(RunId, 100),
+    ?assertEqual(ok, gakudan_audit_kura:record(S, audit_event(run_resumed, RunId))),
+    receive
+        {sealed, Sealed} -> ?assertEqual({ok, N}, Sealed)
+    after 60_000 -> ct:fail({seal_stuck, Sealer})
+    end,
+    ?assertMatch({ok, #{rows := 3001}}, gakudan_audit_kura:verify(S, RunId)).
+
+%% Waits until a session other than ours holds a row lock in gakudan_audit,
+%% so the write below is known to queue behind the sealer.
+wait_for_lock(_RunId, 0) ->
+    ct:fail(sealer_never_locked);
+wait_for_lock(RunId, N) ->
+    #{rows := [#{n := Locks}]} = kura_db:query(
+        ?REPO,
+        ~"""
+        SELECT count(*) AS n FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+        WHERE c.relname = 'gakudan_audit' AND l.mode = 'RowExclusiveLock'
+        """,
+        []
+    ),
+    case Locks of
+        0 ->
+            timer:sleep(5),
+            wait_for_lock(RunId, N - 1);
+        _ ->
+            ok
+    end.
+
 insert_legacy(RunId, Id) ->
     #{command := insert} = kura_db:query(
         ?REPO,
@@ -488,7 +648,7 @@ audit_sink() ->
 
 seq(#{seq := Seq}) -> Seq.
 
-poison(N) ->
+audit_poison(N) ->
     Atoms = [
         begin
             Name = iolist_to_binary(
@@ -663,69 +823,3 @@ audit_event(Type, RunId) ->
 
 chain_types() ->
     [run_started, guardrail_allow, guardrail_block, run_stopped].
-
-%%----------------------------------------------------------------------
-%% Schema management (apply gakudan's migrations to the test DB)
-%%----------------------------------------------------------------------
-
-%% Wait for the database to accept queries (it may still be starting in CI),
-%% so a slow container never turns into a false skip.
-wait_for_db(0) ->
-    db_reachable();
-wait_for_db(N) ->
-    case db_reachable() of
-        true ->
-            true;
-        false ->
-            timer:sleep(1000),
-            wait_for_db(N - 1)
-    end.
-
-db_reachable() ->
-    try kura_db:query(?REPO, ~"SELECT 1", []) of
-        #{} -> true;
-        _ -> false
-    catch
-        _:_ -> false
-    end.
-
-reset_schema() ->
-    _ = kura_db:query(
-        ?REPO,
-        ~"DROP TABLE IF EXISTS gakudan_audit, gakudan_steps, gakudan_tool_results, gakudan_runs, schema_migrations CASCADE",
-        []
-    ),
-    apply_migrations().
-
-truncate_all() ->
-    _ = kura_db:query(
-        ?REPO,
-        ~"TRUNCATE gakudan_audit, gakudan_steps, gakudan_tool_results, gakudan_runs",
-        []
-    ),
-    ok.
-
-apply_migrations() ->
-    lists:foreach(
-        fun({_Version, Module}) ->
-            lists:foreach(
-                fun(Op) ->
-                    SQL = kura_migrator:compile_operation(?REPO, Op),
-                    #{} = kura_db:query(?REPO, SQL, [])
-                end,
-                Module:up()
-            )
-        end,
-        migration_modules()
-    ).
-
-migration_modules() ->
-    _ = application:load(gakudan),
-    {ok, Modules} = application:get_key(gakudan, modules),
-    lists:sort(lists:filtermap(fun migration_version/1, Modules)).
-
-migration_version(Module) ->
-    case re:run(atom_to_list(Module), "^m([0-9]{14})_", [{capture, [1], list}]) of
-        {match, [Version]} -> {true, {list_to_integer(Version), Module}};
-        nomatch -> false
-    end.
