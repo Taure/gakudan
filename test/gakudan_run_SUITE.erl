@@ -12,7 +12,9 @@
     context_transform_runs_before_turn/1,
     thinking_replayed_with_tool_turn/1,
     refusal_fails_the_turn/1,
-    max_tokens_fails_the_turn/1
+    max_tokens_fails_the_turn/1,
+    oversized_response_is_bounded/1,
+    oversized_failure_is_bounded/1
 ]).
 
 all() ->
@@ -25,7 +27,9 @@ all() ->
         context_transform_runs_before_turn,
         thinking_replayed_with_tool_turn,
         refusal_fails_the_turn,
-        max_tokens_fails_the_turn
+        max_tokens_fails_the_turn,
+        oversized_response_is_bounded,
+        oversized_failure_is_bounded
     ].
 
 init_per_suite(Config) ->
@@ -164,7 +168,52 @@ max_tokens_fails_the_turn(_Config) ->
     ?assertMatch({error, {llm_error, {max_tokens, #{output_tokens := 16000}}}}, Reason),
     ?assertEqual([], [E || #{role := {agent, _}} = E <- Entries]).
 
+oversized_response_is_bounded(_Config) ->
+    Junk = lists:duplicate(500_000, 12345),
+    Event = fun(Data) -> [~"data: ", json:encode(Data), ~"\n\n"] end,
+    Body = iolist_to_binary([
+        Event(#{
+            ~"type" => ~"message_start",
+            ~"message" => #{~"usage" => #{~"input_tokens" => 10, ~"output_tokens" => 1}}
+        }),
+        Event(#{
+            ~"type" => ~"message_delta",
+            ~"delta" => #{~"stop_reason" => ~"max_tokens"},
+            ~"usage" => #{
+                ~"output_tokens" => 16000,
+                ~"cache_read_input_tokens" => Junk,
+                ~"junk" => Junk
+            }
+        }),
+        Event(#{~"type" => ~"message_stop"})
+    ]),
+    ?assert(byte_size(Body) > 3_000_000),
+    {ok, Server} = mcp_stub_server:start(fun(_) -> {200, Body} end),
+    Url = iolist_to_binary(io_lib:format("http://127.0.0.1:~p", [mcp_stub_server:port(Server)])),
+    try
+        Llm = {gakudan_llm_anthropic, #{api_key => ~"k", base_url => Url}},
+        {Reason, Entries} = failed_turn_with(Llm),
+        ?assertEqual(
+            {error, {llm_error, {max_tokens, #{input_tokens => 10, output_tokens => 16000}}}},
+            Reason
+        ),
+        [Entry] = [C || #{role := system, content := C} <- Entries],
+        ?assert(byte_size(Entry) =< 4096)
+    after
+        mcp_stub_server:stop(Server)
+    end.
+
+oversized_failure_is_bounded(_Config) ->
+    Huge = {error, {weird, binary:copy(~"x", 3_000_000), lists:seq(1, 100_000)}},
+    {_Reason, Entries} = failed_turn_with({scripted_llm_mod, #{result => Huge}}),
+    [Entry] = [C || #{role := system, content := C} <- Entries],
+    ?assert(byte_size(Entry) =< 4096),
+    ?assertMatch(<<"turn failed: ", _/binary>>, Entry).
+
 failed_turn(Resp) ->
+    failed_turn_with({scripted_llm_mod, #{result => {ok, Resp}}}).
+
+failed_turn_with(Llm) ->
     Self = self(),
     Ref = make_ref(),
     ok = telemetry:attach(
@@ -177,7 +226,7 @@ failed_turn(Resp) ->
         {ok, _Sup, RunId} = gakudan:start_run(#{
             agents => [agent_a_mod],
             router => {gakudan_router_round_robin, #{}},
-            llm => {scripted_llm_mod, #{result => {ok, Resp}}},
+            llm => Llm,
             max_turns => 1
         }),
         ok = gakudan:send(RunId, ~"go"),
@@ -186,7 +235,9 @@ failed_turn(Resp) ->
                 {turn_stop, #{run_id := RunId, outcome := failed, reason := R}} -> R
             after 5000 -> ct:fail(turn_did_not_fail)
             end,
-        {ok, Entries} = gakudan:await(RunId, 5000),
+        {ok, _} = gakudan:await(RunId, 5000),
+        {ok, BB} = gakudan_run:blackboard(RunId),
+        Entries = gakudan_blackboard:entries(BB),
         ok = gakudan:stop(RunId),
         {Reason, Entries}
     after

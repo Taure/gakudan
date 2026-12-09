@@ -3,6 +3,7 @@
 -include_lib("stdlib/include/assert.hrl").
 
 -export([all/0]).
+-export([http_error_body_is_bounded/1, usage_keeps_only_integers/1]).
 -export([log/2]).
 -export([
     empty_system_passes_through/1,
@@ -49,6 +50,8 @@
 
 all() ->
     [
+        http_error_body_is_bounded,
+        usage_keeps_only_integers,
         empty_system_passes_through,
         non_empty_system_gets_cache_control,
         empty_tools_pass_through,
@@ -940,3 +943,49 @@ apply_all(Events) ->
 
 apply_all([], Acc) -> Acc;
 apply_all([E | Rest], Acc) -> apply_all(Rest, gakudan_llm_anthropic:apply_anthropic_event(E, Acc)).
+
+http_error_body_is_bounded(_Config) ->
+    {ok, _} = application:ensure_all_started([inets, ssl]),
+    Big = binary:copy(~"e", 3_000_000),
+    {ok, Server} = mcp_stub_server:start(fun(_) -> {500, Big} end),
+    Url = iolist_to_binary(io_lib:format("http://127.0.0.1:~p", [mcp_stub_server:port(Server)])),
+    Req = #{
+        model => ~"claude-sonnet-4-6",
+        system => ~"sys",
+        tools => [],
+        messages => [#{role => user, content => ~"hi"}]
+    },
+    Opts = #{api_key => ~"k", base_url => Url},
+    try
+        {error, {http_error, 500, Body}} = gakudan_llm_anthropic:complete(Req, Opts),
+        ?assertEqual(binary:copy(~"e", 1024), Body),
+        StreamOpts = Opts#{stream_request_id => make_ref()},
+        {error, {http_error, 500, SBody}} = gakudan_llm_anthropic:stream_call(
+            Req, StreamOpts, self()
+        ),
+        ?assertEqual(1024, byte_size(SBody))
+    after
+        mcp_stub_server:stop(Server)
+    end,
+    ?assertEqual({http_error, 502, ~"short"}, gakudan_llm_anthropic:http_error(502, ~"short")).
+
+usage_keeps_only_integers(_Config) ->
+    Body = iolist_to_binary(
+        json:encode(#{
+            ~"stop_reason" => ~"end_turn",
+            ~"content" => [],
+            ~"usage" => #{
+                ~"input_tokens" => ~"lots",
+                ~"output_tokens" => 7,
+                ~"cache_creation_input_tokens" => [1, 2, 3],
+                ~"cache_read_input_tokens" => 4,
+                ~"extra" => #{~"nested" => 1}
+            }
+        })
+    ),
+    {ok, #{usage := Usage}} = gakudan_llm_anthropic:parse_response(Body),
+    ?assertEqual(#{input_tokens => 0, output_tokens => 7, cache_read_input_tokens => 4}, Usage),
+    {ok, #{usage := Odd}} = gakudan_llm_anthropic:parse_response(
+        ~"{\"content\":[],\"usage\":[1,2]}"
+    ),
+    ?assertEqual(#{input_tokens => 0, output_tokens => 0}, Odd).

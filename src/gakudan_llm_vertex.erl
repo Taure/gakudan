@@ -56,7 +56,7 @@ post(Body, Model, Opts, Url, Token) ->
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             gakudan_llm_anthropic:parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, RespBody}};
+            {error, gakudan_llm_anthropic:http_error(Code, RespBody)};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -122,8 +122,9 @@ stream_loop(ReqId, Sub, Ref, Pending, Acc, Timeout) ->
             Sub ! {gakudan_llm_stream, Ref, {exception, Reason}},
             {error, Reason};
         {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} when Code >= 400 ->
-            Sub ! {gakudan_llm_stream, Ref, {exception, {http_error, Code, Body}}},
-            {error, {http_error, Code, Body}};
+            Error = gakudan_llm_anthropic:http_error(Code, Body),
+            Sub ! {gakudan_llm_stream, Ref, {exception, Error}},
+            {error, Error};
         gakudan_llm_cancel ->
             _ = httpc:cancel_request(ReqId),
             Sub ! {gakudan_llm_stream, Ref, {cancelled, #{}}},
