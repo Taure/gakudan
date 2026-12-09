@@ -26,7 +26,11 @@ harmless for short prompts.
 
 Cache hits and creations are surfaced in the response `usage` map as
 `cache_read_input_tokens` and `cache_creation_input_tokens` (in addition
-to the standard `input_tokens` and `output_tokens`).
+to the standard `input_tokens` and `output_tokens`). Only integer counts
+are kept; any other value in the upstream `usage` object is dropped.
+
+The body of a non-2xx response is cut to 1024 bytes in
+`{error, {http_error, Code, Body}}`.
 
 ## Claude 5 models
 
@@ -372,19 +376,10 @@ parse_response(Body) ->
         Usage -> {ok, Base#{usage => parse_usage(Usage)}}
     end.
 
-parse_usage(Usage) ->
-    Base = #{
-        input_tokens => maps:get(~"input_tokens", Usage, 0),
-        output_tokens => maps:get(~"output_tokens", Usage, 0)
-    },
-    Base1 = maybe_put(Base, cache_creation_input_tokens, ~"cache_creation_input_tokens", Usage),
-    maybe_put(Base1, cache_read_input_tokens, ~"cache_read_input_tokens", Usage).
-
-maybe_put(Map, OutKey, JsonKey, Source) ->
-    case maps:get(JsonKey, Source, undefined) of
-        undefined -> Map;
-        V -> Map#{OutKey => V}
-    end.
+parse_usage(Usage) when is_map(Usage) ->
+    apply_usage_update(#{input_tokens => 0, output_tokens => 0}, Usage);
+parse_usage(_) ->
+    #{input_tokens => 0, output_tokens => 0}.
 
 %% Map known Anthropic stop_reason values to atoms via an explicit whitelist.
 %% Untrusted upstreams (a gateway behind base_url) could otherwise feed novel
@@ -691,23 +686,20 @@ forward(Sub, Ref, #{~"type" := ~"message_delta"} = E, _NewAcc) ->
 forward(_Sub, _Ref, _Other, _NewAcc) ->
     ok.
 
-apply_usage_update(Existing, Update) ->
-    Pairs = [
-        {input_tokens, ~"input_tokens"},
-        {output_tokens, ~"output_tokens"},
-        {cache_creation_input_tokens, ~"cache_creation_input_tokens"},
-        {cache_read_input_tokens, ~"cache_read_input_tokens"}
-    ],
-    lists:foldl(
-        fun({OutKey, JsonKey}, Acc) ->
-            case maps:get(JsonKey, Update, undefined) of
-                undefined -> Acc;
-                V -> Acc#{OutKey => V}
-            end
-        end,
-        Existing,
-        Pairs
-    ).
+apply_usage_update(Existing, Update) when is_map(Update) ->
+    Counts =
+        #{
+            Out => maps:get(Json, Update, undefined)
+         || {Out, Json} <- [
+                {input_tokens, ~"input_tokens"},
+                {output_tokens, ~"output_tokens"},
+                {cache_creation_input_tokens, ~"cache_creation_input_tokens"},
+                {cache_read_input_tokens, ~"cache_read_input_tokens"}
+            ]
+        },
+    maps:merge(Existing, maps:filter(fun(_, V) -> is_integer(V) end, Counts));
+apply_usage_update(Existing, _) ->
+    Existing.
 
 -doc """
 Collapse a fully-streamed accumulator into a canonical
