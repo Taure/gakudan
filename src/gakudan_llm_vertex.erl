@@ -43,7 +43,6 @@ rather than crashing with the token in the reason.
 -export([vertex_body/2, endpoint/4]).
 
 -define(ANTHROPIC_VERSION, ~"vertex-2023-10-16").
--define(DEFAULT_TIMEOUT, 60_000).
 
 complete(Req, Opts) ->
     case config(Req, Opts, "rawPredict") of
@@ -51,16 +50,16 @@ complete(Req, Opts) ->
         {ok, {Url, Token}} -> do_complete(Req, Opts, Url, Token)
     end.
 
-do_complete(Req, Opts, Url, Token) ->
+do_complete(#{model := Model} = Req, Opts, Url, Token) ->
     case body(Req, Opts) of
-        {ok, Body} -> post(Body, Opts, Url, Token);
+        {ok, Body} -> post(Body, Model, Opts, Url, Token);
         {error, _} = Err -> Err
     end.
 
-post(Body, Opts, Url, Token) ->
+post(Body, Model, Opts, Url, Token) ->
     ok = ensure_inets(),
     Request = {Url, auth_headers(Token), "application/json", iolist_to_binary(json:encode(Body))},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
+    Timeout = gakudan_llm_anthropic:request_timeout(Model, Opts),
     case gakudan_http:post(Request, Timeout) of
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             gakudan_llm_anthropic:parse_response(RespBody);
@@ -91,7 +90,7 @@ stream_post(Body, Model, Opts, Url, Token, Subscriber) ->
     ok = ensure_inets(),
     Headers = [{"accept", "text/event-stream"} | auth_headers(Token)],
     Request = {Url, Headers, "application/json", iolist_to_binary(json:encode(Body))},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
+    Timeout = gakudan_llm_anthropic:request_timeout(Model, Opts),
     Ref = maps:get(stream_request_id, Opts),
     Subscriber ! {gakudan_llm_stream, Ref, {start, #{model => Model}}},
     case gakudan_http:post_stream(Request, Timeout) of
