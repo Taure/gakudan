@@ -3,6 +3,7 @@
 -include_lib("stdlib/include/assert.hrl").
 
 -export([all/0, init_per_testcase/2, end_per_testcase/2]).
+-export([log/2, bearer_secret/0]).
 -export([
     start_link_completes_handshake/1,
     list_tools_returns_cached_specs/1,
@@ -21,7 +22,12 @@
     tool_resolution_through_gakudan_mcp_tool/1,
     malformed_call_results_are_errors/1,
     malformed_tool_list_is_handled/1,
-    status_hides_secrets/1
+    status_hides_secrets/1,
+    bad_auth_fails_before_start/1,
+    secrets_by_reference/1,
+    unresolved_reference_fails_call/1,
+    supervised_crash_leaks_no_secret/1,
+    error_payloads_are_bounded/1
 ]).
 
 all() ->
@@ -43,7 +49,12 @@ all() ->
         tool_resolution_through_gakudan_mcp_tool,
         malformed_call_results_are_errors,
         malformed_tool_list_is_handled,
-        status_hides_secrets
+        status_hides_secrets,
+        bad_auth_fails_before_start,
+        secrets_by_reference,
+        unresolved_reference_fails_call,
+        supervised_crash_leaks_no_secret,
+        error_payloads_are_bounded
     ].
 
 init_per_testcase(_Name, Config) ->
@@ -301,14 +312,16 @@ malformed_call_results_are_errors(_Config) ->
     end,
     {ok, Server} = mcp_stub_server:start(Handler),
     {ok, Pid} = start_client(Server),
-    ?assertEqual({error, {rpc_invalid, 1}}, gakudan_mcp_client:call_tool(Pid, ~"number", #{})),
-    ?assertMatch(
-        {error, {rpc_invalid, #{~"content" := 1}}},
+    ?assertEqual(
+        {error, {rpc_invalid, number}}, gakudan_mcp_client:call_tool(Pid, ~"number", #{})
+    ),
+    ?assertEqual(
+        {error, {rpc_invalid, number}},
         gakudan_mcp_client:call_tool(Pid, ~"content_not_list", #{})
     ),
     ?assertEqual({ok, ~""}, gakudan_mcp_client:call_tool(Pid, ~"null_text", #{})),
-    ?assertMatch(
-        {error, {rpc_invalid, _}}, gakudan_mcp_client:call_tool(Pid, ~"bad_is_error", #{})
+    ?assertEqual(
+        {error, {rpc_invalid, string}}, gakudan_mcp_client:call_tool(Pid, ~"bad_is_error", #{})
     ),
     ?assert(is_process_alive(Pid)),
     gakudan_mcp_client:stop(Pid),
@@ -324,7 +337,7 @@ malformed_tool_list_is_handled(_Config) ->
         end
     end,
     {ok, Bad} = mcp_stub_server:start(Lists(1)),
-    ?assertMatch({error, {tools_refresh_failed, {rpc_invalid, _}}}, start_client(Bad)),
+    ?assertEqual({error, {tools_refresh_failed, {rpc_invalid, number}}}, start_client(Bad)),
     mcp_stub_server:stop(Bad),
     {ok, Mixed} = mcp_stub_server:start(Lists([1, #{name => 2}, echo_tool_spec()])),
     {ok, Pid} = start_client(Mixed),
@@ -363,7 +376,197 @@ status_hides_secrets(_Config) ->
     mcp_stub_server:stop(Server),
     mcp_stub_server:stop(Server2).
 
+bad_auth_fails_before_start(_Config) ->
+    Token = "list-token-do-not-log",
+    Url = ~"http://127.0.0.1:1/",
+    Oauth = fun(Cfg) -> {oauth2, maps:merge(#{token_url => Url, client_id => ~"c"}, Cfg)} end,
+    Cases = [
+        {{bearer, Token}, bearer},
+        {{bearer, 42}, bearer},
+        {{bearer, <<>>}, bearer},
+        {{bearer, {env, [$A | $B]}}, bearer},
+        {{bearer, {env, some_atom}}, bearer},
+        {Oauth(#{client_secret => Token}), client_secret},
+        {Oauth(#{}), client_secret},
+        {{oauth2, #{token_url => "x", client_id => ~"c", client_secret => ~"s"}}, oauth2},
+        {{basic, Token}, auth}
+    ],
+    Logs = capture_logs(fun() ->
+        [
+            ?assertEqual(
+                {error, {bad_auth, Field}},
+                gakudan_mcp_client:start_link(#{base_url => Url, auth => Auth})
+            )
+         || {Auth, Field} <- Cases
+        ]
+    end),
+    ?assertEqual(nomatch, binary:match(Logs, list_to_binary(Token))).
+
+secrets_by_reference(_Config) ->
+    Var = "GAKUDAN_MCP_SUITE_BEARER",
+    os:putenv(Var, "env-bearer-token"),
+    try
+        [
+            begin
+                {ok, Server} = mcp_stub_server:start(default_handler()),
+                {ok, Pid} = gakudan_mcp_client:start_link(#{
+                    base_url => stub_url(Server), auth => {bearer, Ref}
+                }),
+                [First | _] = mcp_stub_server:calls(Server),
+                ?assertEqual(
+                    <<"Bearer ", Expected/binary>>,
+                    proplists:get_value("authorization", maps:get(headers, First))
+                ),
+                gakudan_mcp_client:stop(Pid),
+                mcp_stub_server:stop(Server)
+            end
+         || {Ref, Expected} <- [
+                {{env, Var}, ~"env-bearer-token"},
+                {{env, list_to_binary(Var)}, ~"env-bearer-token"},
+                {{?MODULE, bearer_secret}, bearer_secret()}
+            ]
+        ],
+        {ok, OServer} = mcp_stub_server:start(oauth_handler(~"oauth-tok-ref")),
+        OUrl = stub_url(OServer),
+        {ok, OPid} = gakudan_mcp_client:start_link(#{
+            base_url => OUrl,
+            auth => {oauth2, #{token_url => OUrl, client_id => ~"cid", client_secret => {env, Var}}}
+        }),
+        ?assertEqual(
+            nomatch, binary:match(term_to_binary(sys:get_status(OPid)), ~"env-bearer-token")
+        ),
+        gakudan_mcp_client:stop(OPid),
+        mcp_stub_server:stop(OServer)
+    after
+        os:unsetenv(Var)
+    end.
+
+unresolved_reference_fails_call(_Config) ->
+    process_flag(trap_exit, true),
+    os:unsetenv("GAKUDAN_MCP_SUITE_UNSET"),
+    {ok, Server} = mcp_stub_server:start(oauth_handler(~"tok")),
+    Url = stub_url(Server),
+    ?assertEqual(
+        {error, {handshake_failed, {auth_unavailable, bearer}}},
+        gakudan_mcp_client:start_link(#{
+            base_url => Url, auth => {bearer, {env, "GAKUDAN_MCP_SUITE_UNSET"}}
+        })
+    ),
+    ?assertEqual(
+        {error, {handshake_failed, {oauth_token_failed, {auth_unavailable, client_secret}}}},
+        gakudan_mcp_client:start_link(#{
+            base_url => Url,
+            auth =>
+                {oauth2, #{
+                    token_url => Url,
+                    client_id => ~"c",
+                    client_secret => {no_such_module, secret}
+                }}
+        })
+    ),
+    mcp_stub_server:stop(Server).
+
+supervised_crash_leaks_no_secret(_Config) ->
+    Var = "GAKUDAN_MCP_SUITE_SUPERVISED",
+    Secret = ~"supervised-secret-do-not-log",
+    os:putenv(Var, binary_to_list(Secret)),
+    {ok, Server} = mcp_stub_server:start(default_handler()),
+    Crash = fun(Auth) ->
+        capture_logs(fun() ->
+            Spec = #{
+                id => mcp,
+                start =>
+                    {gakudan_mcp_client, start_link, [
+                        #{base_url => stub_url(Server), auth => Auth}
+                    ]},
+                restart => temporary
+            },
+            {ok, Sup} = supervisor:start_link(one_child_sup, Spec),
+            unlink(Sup),
+            [{mcp, Pid, worker, _}] = supervisor:which_children(Sup),
+            Mon = monitor(process, Pid),
+            ok = sys:terminate(Pid, simulated_crash),
+            receive
+                {'DOWN', Mon, process, Pid, simulated_crash} -> ok
+            after 5000 -> ct:fail(child_alive)
+            end,
+            exit(Sup, shutdown)
+        end)
+    end,
+    try
+        Leaky = Crash({bearer, Secret}),
+        ?assertNotEqual(nomatch, binary:match(Leaky, ~"simulated_crash")),
+        ?assertNotEqual(nomatch, binary:match(Leaky, Secret)),
+        ByRef = Crash({bearer, {env, Var}}),
+        ?assertNotEqual(nomatch, binary:match(ByRef, ~"simulated_crash")),
+        ?assertEqual(nomatch, binary:match(ByRef, Secret))
+    after
+        os:unsetenv(Var),
+        mcp_stub_server:stop(Server)
+    end.
+
+error_payloads_are_bounded(_Config) ->
+    process_flag(trap_exit, true),
+    Big = binary:copy(~"x", 4096),
+    {ok, Http} = mcp_stub_server:start(fun(_) -> {500, Big} end),
+    {error, {handshake_failed, {http_error, 500, Body}}} = start_client(Http),
+    ?assertEqual(512, byte_size(Body)),
+    mcp_stub_server:stop(Http),
+    Default = default_handler(),
+    {ok, Rpc} = mcp_stub_server:start(fun
+        (#{~"method" := ~"tools/call", ~"id" := Id}) ->
+            #{jsonrpc => ~"2.0", id => Id, error => #{code => -1, message => Big}};
+        (Req) ->
+            Default(Req)
+    end),
+    {ok, Pid} = start_client(Rpc),
+    {error, {rpc_error, -1, Message}} = gakudan_mcp_client:call_tool(Pid, ~"echo", #{}),
+    ?assertEqual(512, byte_size(Message)),
+    gakudan_mcp_client:stop(Pid),
+    mcp_stub_server:stop(Rpc),
+    {ok, Token} = mcp_stub_server:start(fun
+        (#{~"method" := _} = Req) -> Default(Req);
+        (_) -> {401, Big}
+    end),
+    Url = stub_url(Token),
+    {error, {handshake_failed, {oauth_token_failed, {token_http_error, 401, TBody}}}} =
+        gakudan_mcp_client:start_link(#{
+            base_url => Url,
+            auth => {oauth2, #{token_url => Url, client_id => ~"c", client_secret => ~"s"}}
+        }),
+    ?assertEqual(512, byte_size(TBody)),
+    mcp_stub_server:stop(Token).
+
 %% --- helpers ---
+
+bearer_secret() ->
+    ~"callback-bearer-token".
+
+log(Event, #{config := #{pid := Pid}}) ->
+    Pid ! {captured_log, Event}.
+
+capture_logs(Fun) ->
+    Id = list_to_atom("capture_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    ok = logger:add_handler(Id, ?MODULE, #{level => all, config => #{pid => self()}}),
+    try
+        _ = Fun(),
+        timer:sleep(200)
+    after
+        ok = logger:remove_handler(Id)
+    end,
+    iolist_to_binary([render(E) || E <- drain_logs()]).
+
+drain_logs() ->
+    receive
+        {captured_log, Event} -> [Event | drain_logs()]
+    after 0 -> []
+    end.
+
+render(Event) ->
+    Formatted = logger_formatter:format(Event, #{
+        single_line => true, depth => unlimited, chars_limit => unlimited
+    }),
+    [Formatted, io_lib:format("~0p", [Event])].
 
 start_client(Server) ->
     gakudan_mcp_client:start_link(#{base_url => stub_url(Server)}).
