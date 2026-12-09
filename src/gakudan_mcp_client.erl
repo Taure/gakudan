@@ -11,11 +11,26 @@ server's tool list, and exposes `list_tools/1`, `get_tool/2`,
 
 Auth is `none`, a static `{bearer, Token}`, or `{oauth2, Config}` - the
 OAuth 2.1 client-credentials grant for OAuth-gated servers, with the token
-fetched, cached, and refreshed automatically. The bearer token, the client
-secret and the cached access token are replaced by `redacted` in
-`sys:get_status/1` and in crash reports, wherever the client's state appears
-in them. A result the server sends in the wrong shape comes back as
-`{error, {rpc_invalid, Result}}` instead of crashing the client. See
+fetched, cached, and refreshed automatically.
+
+The bearer token and the client secret are best given by reference:
+`{env, Name}` reads an OS environment variable and `{Mod, Fun}` calls a
+zero-arity function, each time the secret is needed, so no copy sits in the
+config. A literal binary still works, but a supervised client should use a
+reference: the supervisor keeps the child spec, start arguments included,
+and prints it in its reports. `start_link/1` checks the shape of `auth`
+before starting and fails with `{error, {bad_auth, bearer | client_secret |
+oauth2 | auth}}`, naming the field and never echoing its value. A reference
+that does not resolve at use fails the call with
+`{error, {auth_unavailable, bearer | client_secret}}`.
+
+The bearer token, the client secret and the cached access token are
+replaced by `redacted` in `sys:get_status/1` and in crash reports, wherever
+the client's state appears in them. A result the server sends in the wrong
+shape comes back as `{error, {rpc_invalid, Type}}`, `Type` being the JSON
+type of the offending value, instead of crashing the client. Server text in
+errors (`{http_error, Code, Body}`, `{token_http_error, Code, Body}` and the
+`rpc_error` message) is cut to 512 bytes. See
 [ADR 0006](docs/adr/0006-mcp-client.md) and
 [ADR 0015](docs/adr/0015-mcp-oauth.md).
 """.
@@ -25,7 +40,7 @@ in them. A result the server sends in the wrong shape comes back as
 -export([start_link/1, list_tools/1, get_tool/2, call_tool/3, as_tools/1, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, format_status/1]).
 
--export_type([config/0, auth/0, oauth_config/0, tool_spec/0]).
+-export_type([config/0, auth/0, oauth_config/0, secret/0, tool_spec/0]).
 
 -type config() :: #{
     name => atom(),
@@ -36,19 +51,22 @@ in them. A result the server sends in the wrong shape comes back as
     protocol_version => binary()
 }.
 
--type auth() :: none | {bearer, binary()} | {oauth2, oauth_config()}.
+-type auth() :: none | {bearer, secret()} | {oauth2, oauth_config()}.
 
 -type oauth_config() :: #{
     token_url := binary(),
     client_id := binary(),
-    client_secret := binary(),
+    client_secret := secret(),
     scope => binary()
 }.
+
+-type secret() :: binary() | {env, string() | binary()} | {module(), atom()}.
 
 -type tool_spec() :: gakudan_tool:spec().
 
 -define(DEFAULT_TIMEOUT, 30_000).
 -define(DEFAULT_PROTOCOL, ~"2025-06-18").
+-define(MAX_ERROR_TEXT, 512).
 
 -record(state, {
     name :: atom() | undefined,
@@ -69,10 +87,38 @@ and caches the server's tool list before returning.
 """.
 -spec start_link(config()) -> {ok, pid()} | {error, term()}.
 start_link(#{base_url := _} = Config) ->
-    case maps:get(name, Config, undefined) of
-        undefined -> gen_server:start_link(?MODULE, Config, []);
-        Name when is_atom(Name) -> gen_server:start_link({local, Name}, ?MODULE, Config, [])
+    case check_auth(maps:get(auth, Config, none)) of
+        ok -> start(maps:get(name, Config, undefined), Config);
+        {error, _} = Err -> Err
     end.
+
+start(undefined, Config) ->
+    gen_server:start_link(?MODULE, Config, []);
+start(Name, Config) when is_atom(Name) ->
+    gen_server:start_link({local, Name}, ?MODULE, Config, []).
+
+check_auth(none) ->
+    ok;
+check_auth({bearer, Token}) ->
+    valid(is_secret(Token), bearer);
+check_auth({oauth2, #{token_url := Url, client_id := Id, client_secret := Secret}}) when
+    is_binary(Url), is_binary(Id)
+->
+    valid(is_secret(Secret), client_secret);
+check_auth({oauth2, #{token_url := _, client_id := _, client_secret := _}}) ->
+    {error, {bad_auth, oauth2}};
+check_auth({oauth2, #{}}) ->
+    {error, {bad_auth, client_secret}};
+check_auth(_) ->
+    {error, {bad_auth, auth}}.
+
+valid(true, _Field) -> ok;
+valid(false, Field) -> {error, {bad_auth, Field}}.
+
+is_secret(S) when is_binary(S) -> S =/= <<>>;
+is_secret({env, Name}) -> is_binary(Name) orelse io_lib:char_list(Name);
+is_secret({Mod, Fun}) -> is_atom(Mod) andalso is_atom(Fun);
+is_secret(_) -> false.
 
 -doc "Return the cached tool list. The cache is populated at start_link.".
 -spec list_tools(atom() | pid()) -> {ok, [tool_spec()]} | {error, term()}.
@@ -197,22 +243,24 @@ refresh_tools(State) ->
             {ok, State1#state{tools = parse_tools(Tools)}};
         {ok, #{} = Result, State1} when not is_map_key(~"tools", Result) ->
             {ok, State1#state{tools = #{}}};
+        {ok, #{~"tools" := Tools}, _State1} ->
+            {error, {rpc_invalid, json_type(Tools)}};
         {ok, Result, _State1} ->
-            {error, {rpc_invalid, Result}};
+            {error, {rpc_invalid, json_type(Result)}};
         {error, _} = Err ->
             Err
     end.
 
 parse_tools(ToolsJson) ->
-    maps:from_list([
-        {Name, #{
+    #{
+        Name => #{
             name => Name,
             description => maps:get(~"description", T, ~""),
             input_schema => maps:get(~"inputSchema", T, #{})
-        }}
+        }
      || #{~"name" := Name} = T <- ToolsJson,
         is_binary(Name)
-    ]).
+    }.
 
 do_call_tool(Name, Input, State) ->
     Params = #{name => Name, arguments => Input},
@@ -227,10 +275,26 @@ tool_result_from_mcp(#{} = Result) ->
     case {maps:get(~"content", Result, []), maps:get(~"isError", Result, false)} of
         {Content, true} when is_list(Content) -> {error, collect_text_blocks(Content)};
         {Content, false} when is_list(Content) -> {ok, collect_text_blocks(Content)};
-        _ -> {error, {rpc_invalid, Result}}
+        {Content, _} when not is_list(Content) -> {error, {rpc_invalid, json_type(Content)}};
+        {_, IsError} -> {error, {rpc_invalid, json_type(IsError)}}
     end;
 tool_result_from_mcp(Result) ->
-    {error, {rpc_invalid, Result}}.
+    {error, {rpc_invalid, json_type(Result)}}.
+
+json_type(V) when is_map(V) -> object;
+json_type(V) when is_list(V) -> array;
+json_type(V) when is_binary(V) -> string;
+json_type(V) when is_number(V) -> number;
+json_type(V) when is_boolean(V) -> boolean;
+json_type(null) -> null;
+json_type(_) -> other.
+
+truncate(Text) when is_binary(Text), byte_size(Text) > ?MAX_ERROR_TEXT ->
+    binary:part(Text, 0, ?MAX_ERROR_TEXT);
+truncate(Text) when is_binary(Text) ->
+    Text;
+truncate(Other) ->
+    json_type(Other).
 
 collect_text_blocks(Blocks) ->
     Texts = [T || #{~"type" := ~"text", ~"text" := T} <- Blocks, is_binary(T)],
@@ -261,16 +325,16 @@ interpret_response(Json, State) when is_map(Json) ->
         error ->
             case maps:find(~"result", Json) of
                 {ok, Result} -> {ok, Result, State};
-                error -> {error, {rpc_invalid, Json}}
+                error -> {error, {rpc_invalid, object}}
             end
     end;
 interpret_response(Json, _State) ->
-    {error, {rpc_invalid, Json}}.
+    {error, {rpc_invalid, json_type(Json)}}.
 
-mcp_error_code(#{~"code" := C}) -> C;
+mcp_error_code(#{~"code" := C}) when is_integer(C) -> C;
 mcp_error_code(_) -> 0.
 
-mcp_error_message(#{~"message" := M}) -> M;
+mcp_error_message(#{~"message" := M}) -> truncate(M);
 mcp_error_message(_) -> ~"".
 
 http_post(State, BodyMap) ->
@@ -286,7 +350,7 @@ http_post(State, BodyMap, RetryOn401) ->
                             %% Token may have been revoked early: refetch once.
                             http_post(State1#state{token_cache = undefined}, BodyMap, false);
                         _ ->
-                            {error, {http_error, 401, RespBody}, State1}
+                            {error, {http_error, 401, truncate(RespBody)}, State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} when Code >= 200, Code < 300 ->
                     case decode_body(RespBody) of
@@ -294,7 +358,7 @@ http_post(State, BodyMap, RetryOn401) ->
                         {error, Reason} -> {error, Reason, State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} ->
-                    {error, {http_error, Code, RespBody}, State1};
+                    {error, {http_error, Code, truncate(RespBody)}, State1};
                 {error, Reason} ->
                     {error, Reason, State1}
             end;
@@ -320,8 +384,11 @@ decode_body(Body) ->
 
 resolve_auth(#state{auth = none} = State) ->
     {ok, [], State};
-resolve_auth(#state{auth = {bearer, Token}} = State) when is_binary(Token) ->
-    {ok, [bearer_header(Token)], State};
+resolve_auth(#state{auth = {bearer, Ref}} = State) ->
+    case secret(Ref) of
+        {ok, Token} -> {ok, [bearer_header(Token)], State};
+        error -> {error, {auth_unavailable, bearer}, State}
+    end;
 resolve_auth(#state{auth = {oauth2, Cfg}} = State) ->
     case ensure_token(Cfg, State) of
         {ok, Token, State1} -> {ok, [bearer_header(Token)], State1};
@@ -353,7 +420,13 @@ fetch_and_cache(Cfg, State) ->
             Err
     end.
 
-fetch_token(#{token_url := Url, client_id := Id, client_secret := Secret} = Cfg, Timeout) ->
+fetch_token(#{client_secret := Ref} = Cfg, Timeout) ->
+    case secret(Ref) of
+        {ok, Secret} -> fetch_token(Cfg, Secret, Timeout);
+        error -> {error, {auth_unavailable, client_secret}}
+    end.
+
+fetch_token(#{token_url := Url, client_id := Id} = Cfg, Secret, Timeout) ->
     Params =
         [
             {"grant_type", "client_credentials"},
@@ -372,7 +445,7 @@ fetch_token(#{token_url := Url, client_id := Id, client_secret := Secret} = Cfg,
         {ok, {{_, Code, _}, _Hdrs, Body}} when Code >= 200, Code < 300 ->
             parse_token(Body);
         {ok, {{_, Code, _}, _Hdrs, Body}} ->
-            {error, {token_http_error, Code, Body}};
+            {error, {token_http_error, Code, truncate(Body)}};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -394,6 +467,36 @@ parse_token(Body) ->
 %% rather than crash on the arithmetic.
 expires_in(N) when is_integer(N), N > 0 -> N;
 expires_in(_) -> 3600.
+
+%% Resolved on every use and never stored, so the secret is in this process
+%% only while a request is being built.
+secret(Secret) when is_binary(Secret) ->
+    {ok, Secret};
+secret({env, Name}) ->
+    try unicode:characters_to_list(Name) of
+        Var when is_list(Var) -> env(Var);
+        _ -> error
+    catch
+        error:_ -> error
+    end;
+secret({Mod, Fun}) when is_atom(Mod), is_atom(Fun) ->
+    try Mod:Fun() of
+        Secret when is_binary(Secret), Secret =/= <<>> -> {ok, Secret};
+        _ -> error
+    catch
+        _:_ -> error
+    end;
+secret(_) ->
+    error.
+
+env(Var) ->
+    try os:getenv(Var) of
+        false -> error;
+        "" -> error;
+        Value -> {ok, unicode:characters_to_binary(Value)}
+    catch
+        error:_ -> error
+    end.
 
 ensure_inets() ->
     case inets:start() of

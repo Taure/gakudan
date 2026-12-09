@@ -231,9 +231,13 @@ supervision tree:
     name      => my_github_mcp,
     transport => http,
     base_url  => ~"https://mcp.internal/github",
-    auth      => {bearer, ~"<token>"}
+    auth      => {bearer, {env, "GITHUB_MCP_TOKEN"}}
 }).
 ```
+
+Secrets go by reference, `{env, Name}` or a zero-arity `{Mod, Fun}`, resolved
+on each request, so they stay out of the supervisor's child spec and its
+reports. A literal binary still works for a client you start by hand.
 
 For OAuth-gated MCP servers, use the OAuth 2.1 client-credentials grant
 instead of a static bearer token:
@@ -242,7 +246,7 @@ instead of a static bearer token:
 auth => {oauth2, #{
     token_url     => ~"https://auth.example.com/oauth/token",
     client_id     => ~"...",
-    client_secret => ~"...",
+    client_secret => {env, "MCP_CLIENT_SECRET"},
     scope         => ~"mcp.read mcp.tools"   %% optional
 }}
 ```
