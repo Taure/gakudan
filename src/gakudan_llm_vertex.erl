@@ -13,16 +13,26 @@ Config:
 ```erlang
 {gakudan_llm_vertex, #{
     project   => ~"my-gcp-project",
-    location  => ~"europe-west1",
+    location  => ~"global",          %% or ~"eu" / ~"us", or a single region
     token_fun => fun my_adc:access_token/0   %% or access_token => ~"ya29..."
 }}
 ```
 
 The model id comes from the agent's `c:gakudan_agent:model/0` (e.g.
-`~"claude-sonnet-4-5@20250929"`). Auth is the host's responsibility:
+`~"claude-sonnet-4-6"`; Claude 4.6 and later take the bare id, older models
+an `@` snapshot suffix). Single regions such as `europe-west1` serve Claude
+Sonnet 4.6 and earlier; newer models are served only from `global` and the
+`us` / `eu` multi-regions. Auth is the host's responsibility:
 provide `token_fun` (a `fun/0` returning a fresh token, recommended) or a
 static `access_token`, or set `GOOGLE_VERTEX_TOKEN`. gakudan does not
 bundle a Google ADC/OAuth implementation.
+
+`project`, `location` and the model id are checked before the URL is built,
+so none of them can redirect the request (and the bearer token) to another
+host: a value outside the GCP naming rules returns
+`{error, {bad_config, bad_project | bad_location | bad_model}}`. A token
+that is not a non-empty binary returns `{error, {bad_config, bad_access_token}}`
+rather than crashing with the token in the reason.
 """.
 
 -behaviour(gakudan_llm).
@@ -34,14 +44,13 @@ bundle a Google ADC/OAuth implementation.
 -define(DEFAULT_TIMEOUT, 60_000).
 
 complete(Req, Opts) ->
-    case config(Opts) of
+    case config(Req, Opts, "rawPredict") of
         {error, _} = Err -> Err;
-        {ok, {Project, Location, Token}} -> do_complete(Req, Opts, Project, Location, Token)
+        {ok, {Url, Token}} -> do_complete(Req, Opts, Url, Token)
     end.
 
-do_complete(#{model := Model} = Req, Opts, Project, Location, Token) ->
+do_complete(Req, Opts, Url, Token) ->
     ok = ensure_inets(),
-    Url = endpoint(Project, Location, Model, "rawPredict"),
     Body = vertex_body(Req, Opts),
     Request = {Url, auth_headers(Token), "application/json", iolist_to_binary(json:encode(Body))},
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
@@ -58,16 +67,15 @@ do_complete(#{model := Model} = Req, Opts, Project, Location, Token) ->
 -spec stream_call(gakudan_llm:request(), map(), pid()) ->
     {ok, gakudan_llm:response()} | {error, term()}.
 stream_call(Req, Opts, Subscriber) ->
-    case config(Opts) of
+    case config(Req, Opts, "streamRawPredict") of
         {error, _} = Err ->
             Err;
-        {ok, {Project, Location, Token}} ->
-            do_stream(Req, Opts, Project, Location, Token, Subscriber)
+        {ok, {Url, Token}} ->
+            do_stream(Req, Opts, Url, Token, Subscriber)
     end.
 
-do_stream(#{model := Model} = Req, Opts, Project, Location, Token, Subscriber) ->
+do_stream(#{model := Model} = Req, Opts, Url, Token, Subscriber) ->
     ok = ensure_inets(),
-    Url = endpoint(Project, Location, Model, "streamRawPredict"),
     Body = (vertex_body(Req, Opts))#{stream => true},
     Headers = [{"accept", "text/event-stream"} | auth_headers(Token)],
     Request = {Url, Headers, "application/json", iolist_to_binary(json:encode(Body))},
@@ -129,42 +137,81 @@ vertex_body(Req, Opts) ->
     Body = gakudan_llm_anthropic:build_body(Req, Opts),
     (maps:remove(model, Body))#{anthropic_version => ?ANTHROPIC_VERSION}.
 
--doc "Build the Vertex `publishers/anthropic` prediction URL for `Action`.".
--spec endpoint(binary(), binary(), binary(), string()) -> string().
+-doc """
+Build the Vertex `publishers/anthropic` prediction URL for `Action`
+(`"rawPredict"` or `"streamRawPredict"`).
+
+`global` and the `us` / `eu` multi-regions have their own hosts; any other
+location is a single region served from `<location>-aiplatform.googleapis.com`.
+Every part is checked against the GCP naming rules first, so no argument can
+point the URL at another host.
+""".
+-spec endpoint(binary(), binary(), binary(), string()) ->
+    {ok, string()} | {error, {bad_config, bad_project | bad_location | bad_model | bad_action}}.
 endpoint(Project, Location, Model, Action) ->
-    lists:flatten(
-        io_lib:format(
-            "https://~s-aiplatform.googleapis.com/v1/projects/~s/locations/~s"
-            "/publishers/anthropic/models/~s:~s",
-            [Location, Project, Location, Model, Action]
-        )
-    ).
+    maybe
+        ok ?= valid(Project, ~B"\A[a-z][a-z0-9-]{4,28}[a-z0-9]\z", bad_project),
+        ok ?= location(Location),
+        ok ?= valid(Model, ~B"\A[A-Za-z0-9._@-]+\z", bad_model),
+        ok ?= action(Action),
+        {ok,
+            lists:flatten(
+                io_lib:format(
+                    "https://~s/v1/projects/~s/locations/~s/publishers/anthropic/models/~s:~s",
+                    [host(Location), Project, Location, Model, Action]
+                )
+            )}
+    end.
+
+host(~"global") -> "aiplatform.googleapis.com";
+host(~"us") -> "aiplatform.us.rep.googleapis.com";
+host(~"eu") -> "aiplatform.eu.rep.googleapis.com";
+host(Region) -> binary_to_list(Region) ++ "-aiplatform.googleapis.com".
 
 auth_headers(Token) ->
     [{"authorization", "Bearer " ++ binary_to_list(Token)}].
 
-config(Opts) ->
-    case {project(Opts), location(Opts), token(Opts)} of
-        {undefined, _, _} -> {error, {bad_config, missing_project}};
-        {_, undefined, _} -> {error, {bad_config, missing_location}};
-        {_, _, undefined} -> {error, {bad_config, missing_access_token}};
-        {Project, Location, Token} -> {ok, {Project, Location, Token}}
+config(#{model := Model}, Opts, Action) ->
+    maybe
+        {ok, Project} ?= required(project, Opts),
+        {ok, Location} ?= required(location, Opts),
+        {ok, Url} ?= endpoint(Project, Location, Model, Action),
+        {ok, Token} ?= token(Opts),
+        {ok, {Url, Token}}
     end.
 
-project(#{project := P}) when is_binary(P) -> P;
-project(_) -> undefined.
+required(project, #{project := P}) -> {ok, P};
+required(project, _) -> {error, {bad_config, missing_project}};
+required(location, #{location := L}) -> {ok, L};
+required(location, _) -> {error, {bad_config, missing_location}}.
 
-location(#{location := L}) when is_binary(L) -> L;
-location(_) -> undefined.
+location(L) when L =:= ~"global"; L =:= ~"us"; L =:= ~"eu" -> ok;
+location(L) -> valid(L, ~B"\A[a-z]+-[a-z]+[0-9]+\z", bad_location).
 
-token(#{token_fun := F}) when is_function(F, 0) -> F();
-token(#{access_token := T}) when is_binary(T) -> T;
+action("rawPredict") -> ok;
+action("streamRawPredict") -> ok;
+action(_) -> {error, {bad_config, bad_action}}.
+
+valid(Value, Pattern, Reason) when is_binary(Value) ->
+    case re:run(Value, Pattern, [{capture, none}]) of
+        match -> ok;
+        nomatch -> {error, {bad_config, Reason}}
+    end;
+valid(_, _, Reason) ->
+    {error, {bad_config, Reason}}.
+
+token(#{token_fun := F}) when is_function(F, 0) -> bearer(F());
+token(#{access_token := T}) ->
+    bearer(T);
 token(_) ->
     case os:getenv("GOOGLE_VERTEX_TOKEN") of
-        false -> undefined;
-        "" -> undefined;
-        Val -> list_to_binary(Val)
+        false -> {error, {bad_config, missing_access_token}};
+        "" -> {error, {bad_config, missing_access_token}};
+        Val -> {ok, list_to_binary(Val)}
     end.
+
+bearer(T) when is_binary(T), T =/= <<>> -> {ok, T};
+bearer(_) -> {error, {bad_config, bad_access_token}}.
 
 ensure_inets() ->
     case inets:start() of
