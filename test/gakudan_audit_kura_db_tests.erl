@@ -30,6 +30,8 @@ db_test_() ->
         ?_test(seal_refuses_keyed()),
         ?_test(seal_previously_keyed()),
         ?_test(seal_inventory()),
+        ?_test(seal_rewrite()),
+        ?_test(inventory_errors()),
         ?_test(write_during_seal()),
         ?_test(empty_run()),
         ?_test(oversized_row()),
@@ -150,7 +152,10 @@ sealed_legacy() ->
     {S, RunId} = run(),
     Ids = [legacy_id(1, ~"b"), legacy_id(1, ~"a"), legacy_id(2, ~"c")],
     [insert_legacy(RunId, Id) || Id <- Ids],
-    Inventory = #{rows => 3, last_id => lists:max(Ids)},
+    {ok, Inventory} = gakudan_audit_kura:inventory(S, RunId),
+    #{rows := 3, last_id := Last, digest := Digest} = Inventory,
+    ?assertEqual(lists:max(Ids), Last),
+    ?assertEqual(64, byte_size(Digest)),
     ?assertEqual({ok, 3}, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)),
     ?assertMatch({ok, #{rows := 3}}, gakudan_audit_kura:verify(S, RunId)),
     ok = record(S, run_resumed, RunId),
@@ -169,7 +174,7 @@ sealed_legacy() ->
 seal_refuses_keyed() ->
     {S, RunId} = run(),
     Legacy = legacy_id(1, ~"a"),
-    Inventory = #{rows => 1, last_id => Legacy},
+    Inventory = #{rows => 1, last_id => Legacy, digest => ~"d"},
     ?assertEqual({error, not_found}, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)),
     insert_legacy(RunId, Legacy),
     ok = record(S, run_resumed, RunId),
@@ -181,10 +186,10 @@ seal_previously_keyed() ->
         ~"SELECT id FROM gakudan_audit WHERE run_id = $1 ORDER BY seq", [RunId]
     ),
     [First | _] = Ids = [Id || #{id := Id} <- Rows],
-    Inventory = #{rows => 4, last_id => lists:max(Ids)},
     #{command := update} = query(
         ~"UPDATE gakudan_audit SET seq = NULL WHERE run_id = $1", [RunId]
     ),
+    {ok, Inventory} = gakudan_audit_kura:inventory(S, RunId),
     {error, {previously_keyed, Keyed}} = gakudan_audit_kura:seal_legacy(S, RunId, Inventory),
     ?assert(lists:member(Keyed, Ids)),
     #{command := update} = query(~"UPDATE gakudan_audit SET turn = 9 WHERE id = $1", [First]),
@@ -198,18 +203,61 @@ seal_inventory() ->
     {S, RunId} = run(),
     [A, B] = Ids = [legacy_id(1, ~"a"), legacy_id(2, ~"b")],
     [insert_legacy(RunId, Id) || Id <- Ids],
-    Found = {error, {inventory_mismatch, #{rows => 2, last_id => B}}},
-    ?assertEqual(Found, gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 3, last_id => B})),
-    ?assertEqual(Found, gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 2, last_id => A})),
-    ?assertEqual(Found, gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 1, last_id => B})),
+    {ok, #{digest := D} = Inventory} = gakudan_audit_kura:inventory(S, RunId),
+    ?assertEqual(#{rows => 2, last_id => B, digest => D}, Inventory),
+    Found = {error, {inventory_mismatch, Inventory}},
+    Seal = fun(Inv) -> gakudan_audit_kura:seal_legacy(S, RunId, Inv) end,
+    ?assertEqual(Found, Seal(Inventory#{rows := 3})),
+    ?assertEqual(Found, Seal(Inventory#{last_id := A})),
+    ?assertEqual(Found, Seal(Inventory#{rows := 1})),
+    ?assertEqual(Found, Seal(Inventory#{digest := binary:copy(~"0", 64)})),
+    ?assertEqual(Found, Seal(Inventory#{digest := ~""})),
     ?assertMatch({tampered, [_, _]}, gakudan_audit_kura:verify(S, RunId)),
     [
-        ?assertEqual(
-            {error, {bad_inventory, Bad}}, gakudan_audit_kura:seal_legacy(S, RunId, Bad)
-        )
-     || Bad <- [#{rows => 2}, #{rows => 0, last_id => B}, #{rows => 2, last_id => "x"}]
+        ?assertEqual({error, {bad_inventory, Bad}}, Seal(Bad))
+     || Bad <- [
+            #{rows => 2},
+            #{rows => 2, last_id => B},
+            Inventory#{rows := 0},
+            Inventory#{last_id := "x"},
+            Inventory#{digest := "x"}
+        ]
     ],
-    ?assertEqual({ok, 2}, gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 2, last_id => B})).
+    ?assertEqual({ok, 2}, Seal(Inventory)).
+
+seal_rewrite() ->
+    {S, RunId} = run(),
+    Types = [run_started, guardrail_block, run_stopped],
+    Ids = [legacy_id(T, ~"x") || T <- [1, 2, 3]],
+    [insert_legacy(RunId, Id, fixed_event(T, RunId)) || {Id, T} <- lists:zip(Ids, Types)],
+    {ok, Inventory} = gakudan_audit_kura:inventory(S, RunId),
+    ?assertEqual({ok, 3}, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)),
+    Block = lists:nth(2, Ids),
+    #{rows := [#{data := Data}]} = query(~"SELECT data FROM gakudan_audit WHERE id = $1", [Block]),
+    Allow = binary:replace(Data, ~"guardrail_block", ~"guardrail_allow"),
+    ?assertEqual(byte_size(Data), byte_size(Allow)),
+    #{command := update} = query(
+        ~"UPDATE gakudan_audit SET seq = NULL, row_hash = NULL WHERE run_id = $1", [RunId]
+    ),
+    #{command := update} = query(~"UPDATE gakudan_audit SET data = $1 WHERE id = $2", [Allow, Block]),
+    {error, {inventory_mismatch, Found}} = gakudan_audit_kura:seal_legacy(S, RunId, Inventory),
+    ?assertEqual(maps:remove(digest, Inventory), maps:remove(digest, Found)),
+    ?assertNotEqual(maps:get(digest, Inventory), maps:get(digest, Found)),
+    ?assertMatch({tampered, [_, _, _]}, gakudan_audit_kura:verify(S, RunId)),
+    ?assertMatch(
+        #{rows := [#{seq := null}]}, query(~"SELECT seq FROM gakudan_audit WHERE id = $1", [Block])
+    ).
+
+inventory_errors() ->
+    {S, RunId} = run(),
+    ?assertEqual({error, not_found}, gakudan_audit_kura:inventory(#{repo => ?REPO}, RunId)),
+    Id = legacy_id(1, ~"big"),
+    insert_legacy(RunId, Id, binary:copy(~"x", 2 * 1048576)),
+    ?assertEqual({error, {unsealable, Id}}, gakudan_audit_kura:inventory(S, RunId)),
+    ?assertEqual(
+        {error, {unsealable, Id}},
+        gakudan_audit_kura:seal_legacy(S, RunId, #{rows => 1, last_id => Id, digest => ~"d"})
+    ).
 
 write_during_seal() ->
     {S, RunId} = run(),
@@ -223,10 +271,10 @@ write_during_seal() ->
         """,
         [<<RunId/binary, "-">>, RunId, term_to_binary(event(run_started, RunId)), N]
     ),
-    Last = iolist_to_binary([RunId, "-", io_lib:format("~6..0b", [N])]),
+    {ok, Inventory} = gakudan_audit_kura:inventory(S, RunId),
     Self = self(),
     _ = spawn_link(fun() ->
-        Self ! {sealed, gakudan_audit_kura:seal_legacy(S, RunId, #{rows => N, last_id => Last})}
+        Self ! {sealed, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)}
     end),
     wait_for_lock(200),
     ?assertEqual(ok, record(S, run_resumed, RunId)),
@@ -348,14 +396,20 @@ legacy_id(Ms, Tag) ->
     iolist_to_binary(io_lib:format("aud-~13..0b-~s-~s", [Ms, Rand, Tag])).
 
 insert_legacy(RunId, Id) ->
+    insert_legacy(RunId, Id, term_to_binary(event(run_started, RunId))).
+
+insert_legacy(RunId, Id, Data) ->
     #{command := insert} = query(
         ~"""
         INSERT INTO gakudan_audit (id, run_id, type, data, event_hash, prev_hash, row_hash,
         inserted_at) VALUES ($1, $2, 'run_started', $3, 'h', 'genesis', 'legacy-tail', now())
         """,
-        [Id, RunId, term_to_binary(event(run_started, RunId))]
+        [Id, RunId, Data]
     ),
     ok.
+
+fixed_event(Type, RunId) ->
+    term_to_binary((event(Type, RunId))#{timestamp => 1}, [deterministic]).
 
 parallel(N, Fun) ->
     Self = self(),

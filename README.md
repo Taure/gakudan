@@ -449,9 +449,10 @@ completeness: record each run's row count and head (every append emits
 end of a run.
 
 Upgrading from a sink without a key: rows written before it have no `seq` and
-verify as tampered. Before deploying the key, record each existing run's row
-count and greatest `id` outside the database. After deploying it, run
-`gakudan_audit_kura:seal_legacy(State, RunId, #{rows => N, last_id => Id})`
+verify as tampered. Before deploying the key, take each existing run's
+`gakudan_audit_kura:inventory(#{repo => Repo}, RunId)` (row count, greatest
+`id` and a SHA-256 over every row) and keep it outside the database. After
+deploying the key, run `gakudan_audit_kura:seal_legacy(State, RunId, Inventory)`
 once for each existing run that `verify(State, RunId, #{legacy => allow})`
 reports as `{unverifiable, Ids}`, never on one it reports as tampered. A run
 that already wrote keyed rows can only be checked with that `legacy => allow`

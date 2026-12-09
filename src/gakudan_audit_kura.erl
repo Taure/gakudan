@@ -36,7 +36,8 @@ UPDATE on the table is detected too.
 in pages of 64, and a blob over 1 MiB is never fetched, so a row an attacker
 inflated counts as tampered rather than filling memory. A row whose columns
 hold values the writer never produces counts as tampered too. `max_rows` in
-`verify/3` and `list/3` bounds how many rows a call reads. `list/2` verifies the
+`verify/3` and `list/3` bounds how many rows a call reads: 100000 by default,
+`infinity` to read every row. `list/2` verifies the
 chain first and only decodes a run whose every row passed, with
 `binary_to_term/2` `[safe]`; a compressed or oversized blob fails with
 `{undecodable, Id}` rather than creating atoms.
@@ -67,12 +68,14 @@ verify as tampered under a new one.
 They have no `seq`, and neither does a row whose `seq` someone cleared, so by
 default `verify/2` reports every row without `seq` as tampered.
 
-Sealing is a one-off migration. Before deploying the key, record each
-existing run's row count and greatest `id` somewhere the database cannot
-change. After deploying it, check each run with `verify/3` and
+Sealing is a one-off migration. Before deploying the key, take each existing
+run's inventory with `inventory/2` (row count, greatest `id` and a SHA-256
+over every row's `id` and blob) and store it somewhere the database cannot
+change. After deploying the key, check each run with `verify/3` and
 `#{legacy => allow}`, and run `seal_legacy/3` with its inventory on the runs
-that come back `{unverifiable, Ids}`: it trusts the rows as they are and keys
-them. Never seal a run that verify reports as tampered.
+that come back `{unverifiable, Ids}`: it keys the rows only if they still
+match the inventory byte for byte. Never seal a run that verify reports as
+tampered.
 
 A run that wrote keyed rows before it was sealed cannot be sealed; verify it
 with `verify/3` and `#{legacy => allow}`, which reports its old rows as
@@ -95,7 +98,7 @@ refused because the head row fails its MAC returns
 -include_lib("kura/include/kura.hrl").
 
 -export([init/1, record/2]).
--export([list/2, list/3, verify/2, verify/3, seal_legacy/3]).
+-export([list/2, list/3, verify/2, verify/3, inventory/2, seal_legacy/3]).
 
 -ifdef(TEST).
 -export([
@@ -112,11 +115,12 @@ refused because the head row fails its MAC returns
 
 -type key_ref() :: {env, string() | binary()} | {module(), atom()}.
 -type state() :: #{repo := module(), key := key_ref()}.
--type opts() :: #{legacy => deny | allow, max_rows => pos_integer()}.
--type inventory() :: #{rows := pos_integer(), last_id := binary()}.
+-type opts() :: #{legacy => deny | allow, max_rows => pos_integer() | infinity}.
+-type inventory() :: #{rows := pos_integer(), last_id := binary(), digest := binary()}.
 -type summary() :: #{rows := pos_integer(), head := binary()}.
 
 -define(MIN_KEY_BYTES, 32).
+-define(MAX_ROWS, 100000).
 -define(MAX_EVENT_BYTES, 1048576).
 -define(PAGE, 64).
 -define(WRITE_ATTEMPTS, 10).
@@ -298,17 +302,18 @@ legacy_tail(Repo, Key, RunId) ->
 Key the rows a run wrote before the chain was keyed, trusting them as they are.
 
 A one-off migration step, run once per existing run after deploying the key
-and before the run writes again. `Inventory` is the run's row count and
-greatest `id`, recorded out of band before the key was deployed (from a
-backup, or a query run at upgrade time). In one transaction, under the same
-lock writers take, it gives the run's rows `seq` 1..N in id order and
-computes their content hashes, links and MACs, and rolls all of it back
-unless the rows it sealed match the inventory.
+and before the run writes again. `Inventory` is what `inventory/2` returned
+for the run before the key was deployed, kept out of band since. In one
+transaction, under the same lock writers take, it gives the run's rows `seq`
+1..N in id order and computes their content hashes, links and MACs, and
+rolls all of it back unless the rows it sealed match the inventory: the same
+count, the same greatest `id` and the same digest over every row's `id` and
+blob.
 
 Returns the number of rows sealed, or:
 
-- `{error, {inventory_mismatch, #{rows := N, last_id := Id}}}` - what the
-  run holds now differs from the inventory;
+- `{error, {inventory_mismatch, #{rows := N, last_id := Id, digest := D}}}` -
+  what the run holds now differs from the inventory;
 - `{error, {previously_keyed, Id}}` - a row's `row_hash` is a MAC under the
   configured key, so the run was keyed and has had its `seq` cleared;
 - `{error, already_keyed}` - the run has keyed rows;
@@ -319,7 +324,9 @@ Returns the number of rows sealed, or:
 The keyed-MAC check tries each row at `seq` 1 and at its depth along the
 stored `prev_hash` links. It catches a run whose `seq` was cleared and whose
 rows were otherwise left alone; a run rewritten end to end, links included,
-has no keyed MAC left to find. That is what the inventory is for.
+has no keyed MAC left to find. The inventory's digest catches that: a blob
+rewritten after the inventory was taken no longer matches it, even at the
+same size.
 
 Sealing vouches for whatever the rows hold at the time: an edit made before
 it is not detected afterwards. Never seal a run that `verify/3` with
@@ -327,11 +334,13 @@ it is not detected afterwards. Never seal a run that `verify/3` with
 """.
 -spec seal_legacy(state(), gakudan:run_id(), inventory()) ->
     {ok, pos_integer()} | {error, term()}.
-seal_legacy(#{repo := Repo, key := Ref}, RunId, #{rows := N, last_id := LastId}) when
-    is_integer(N), N > 0, is_binary(LastId)
+seal_legacy(
+    #{repo := Repo, key := Ref}, RunId, #{rows := N, last_id := LastId, digest := Digest}
+) when
+    is_integer(N), N > 0, is_binary(LastId), is_binary(Digest)
 ->
     case resolve(Ref) of
-        {ok, Key} -> transact(Repo, fun() -> seal(Repo, Key, RunId, {N, LastId}) end);
+        {ok, Key} -> transact(Repo, fun() -> seal(Repo, Key, RunId, {N, LastId, Digest}) end);
         {error, _} = Err -> Err
     end;
 seal_legacy(_State, _RunId, Inventory) ->
@@ -351,7 +360,8 @@ seal(Repo, Key, RunId, Inventory) ->
                         depths => #{},
                         prev => genesis(),
                         seq => 1,
-                        last => undefined
+                        last => undefined,
+                        digest => crypto:hash_init(sha256)
                     },
                     {done, inventoried(seal_pages(RunId, start, Acc), Inventory)};
                 [_] ->
@@ -359,10 +369,67 @@ seal(Repo, Key, RunId, Inventory) ->
             end
     end.
 
-inventoried(#{seq := Next, last := Id}, {N, Id}) when Next =:= N + 1 ->
-    N;
-inventoried(#{seq := Next, last := Id}, _Inventory) ->
-    throw({?MODULE, {error, {inventory_mismatch, #{rows => Next - 1, last_id => Id}}}}).
+inventoried(#{seq := Next, last := Id, digest := Ctx}, {N, LastId, Digest}) ->
+    Found = digest(Ctx),
+    case Next =:= N + 1 andalso Id =:= LastId andalso equal(Found, Digest) of
+        true ->
+            N;
+        false ->
+            Mismatch = #{rows => Next - 1, last_id => Id, digest => Found},
+            throw({?MODULE, {error, {inventory_mismatch, Mismatch}}})
+    end.
+
+-doc """
+A run's inventory for `seal_legacy/3`: its row count, greatest `id` and
+`digest`, the lowercase hex SHA-256 over every row in `id` order of
+`<<IdSize:16, Id/binary, DataSize:32, Data/binary>>`.
+
+Take it before deploying the key, while the run is not writing, and keep it
+somewhere the database's writers cannot reach: the digest binds the content
+of every row, so a row rewritten between inventory and seal is refused even
+when its size is unchanged. Only the rows without `seq` are counted, and only
+`repo` is read from `State`, so it runs before a key exists.
+
+Returns `{error, not_found}` for a run with no such rows and
+`{error, {unsealable, Id}}` for a blob over 1 MiB.
+""".
+-spec inventory(#{repo := module(), _ => _}, gakudan:run_id()) ->
+    {ok, inventory()} | {error, term()}.
+inventory(#{repo := Repo}, RunId) ->
+    transact(Repo, fun() ->
+        Acc = inventory_pages(Repo, RunId, start, #{
+            rows => 0, last => undefined, digest => crypto:hash_init(sha256)
+        }),
+        case Acc of
+            #{rows := 0} ->
+                throw({?MODULE, {error, not_found}});
+            #{rows := N, last := Id, digest := Ctx} ->
+                {done, #{rows => N, last_id => Id, digest => digest(Ctx)}}
+        end
+    end).
+
+inventory_pages(Repo, RunId, Cursor, Acc) ->
+    Rows = unwrap(kura_repo_worker:all(Repo, page(RunId, legacy, Cursor))),
+    Acc1 = inventory_rows(Rows, Acc),
+    case length(Rows) < ?PAGE of
+        true -> Acc1;
+        false -> inventory_pages(Repo, RunId, cursor(legacy, lists:last(Rows)), Acc1)
+    end.
+
+inventory_rows([], Acc) ->
+    Acc;
+inventory_rows([#{id := Id, data := Data} | Rest], #{rows := N, digest := Ctx} = Acc) when
+    is_binary(Data)
+->
+    inventory_rows(Rest, Acc#{rows := N + 1, last := Id, digest := framed(Ctx, Id, Data)});
+inventory_rows([Row | _], _Acc) ->
+    throw({?MODULE, {error, {unsealable, maps:get(id, Row, undefined)}}}).
+
+framed(Ctx, Id, Data) ->
+    crypto:hash_update(Ctx, <<(byte_size(Id)):16, Id/binary, (byte_size(Data)):32, Data/binary>>).
+
+digest(Ctx) ->
+    binary:encode_hex(crypto:hash_final(Ctx), lowercase).
 
 links(Repo, RunId, Cursor, Acc) ->
     Rows = unwrap(kura_repo_worker:all(Repo, page(RunId, legacy, Cursor, no_data))),
@@ -390,6 +457,7 @@ seal_rows([], Acc) ->
     Acc;
 seal_rows([#{id := Id, data := Data} = Row | Rest], Acc) when is_binary(Data) ->
     #{repo := Repo, key := Key, links := Links, depths := Depths, prev := Prev, seq := Seq} = Acc,
+    #{digest := Ctx} = Acc,
     {Depth, Depths1} = depth(maps:get(row_hash, Row, undefined), Links, Depths),
     case previously_keyed(Key, Row, lists:usort([1, Depth])) of
         true -> throw({?MODULE, {error, {previously_keyed, Id}}});
@@ -400,7 +468,13 @@ seal_rows([#{id := Id, data := Data} = Row | Rest], Acc) when is_binary(Data) ->
     Changes = Changes0#{row_hash => Mac},
     CS = kura_changeset:cast(gakudan_audit_schema, Row, Changes, maps:keys(Changes)),
     _ = unwrap(kura_repo_worker:update(Repo, CS)),
-    seal_rows(Rest, Acc#{depths := Depths1, prev := Mac, seq := Seq + 1, last := Id});
+    seal_rows(Rest, Acc#{
+        depths := Depths1,
+        prev := Mac,
+        seq := Seq + 1,
+        last := Id,
+        digest := framed(Ctx, Id, Data)
+    });
 seal_rows([Row | _], _Acc) ->
     throw({?MODULE, {error, {unsealable, maps:get(id, Row, undefined)}}}).
 
@@ -437,8 +511,9 @@ All audit events for a run, in write order, decoded only once every row has
 verified. Fails with `{tampered, Ids}` as `verify/3` would, and with
 `{undecodable, Id}` on an intact blob that is not a map or names an atom this
 node does not have. With `#{legacy => allow}` rows without `seq` are decoded
-too, unauthenticated. With `#{max_rows => N}` a run of more than N rows fails
-with `{too_many_rows, N}` before anything is decoded. A run with no rows gives
+too, unauthenticated. A run of more than `max_rows` rows (100000 unless
+`#{max_rows => N}` says otherwise; `infinity` lifts the bound) fails with
+`{too_many_rows, N}` before anything is decoded. A run with no rows gives
 `{ok, []}`.
 """.
 -spec list(state(), gakudan:run_id(), opts()) ->
@@ -496,7 +571,8 @@ Walk a run's chain with the configured key.
 - `{unverifiable, Ids}` - only with `#{legacy => allow}`: the rows without
   `seq`, when every keyed row is intact.
 - `{error, not_found}` - the run has no rows.
-- `{error, {too_many_rows, N}}` - with `#{max_rows => N}`, the run has more.
+- `{error, {too_many_rows, N}}` - the run has more than `max_rows` rows:
+  100000 unless `#{max_rows => N}` says otherwise, `infinity` for no bound.
 - `{error, {read_failed, Class}}` - reading the rows raised.
 """.
 -spec verify(state(), gakudan:run_id(), opts()) ->
@@ -532,7 +608,7 @@ acc(Key, Mode, Opts) ->
         key => Key,
         mode => Mode,
         legacy_policy => legacy_policy(Opts),
-        max_rows => maps:get(max_rows, Opts, infinity),
+        max_rows => maps:get(max_rows, Opts, ?MAX_ROWS),
         prev => genesis(),
         count => 0,
         bad => [],
