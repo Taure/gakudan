@@ -27,7 +27,8 @@
     secrets_by_reference/1,
     unresolved_reference_fails_call/1,
     supervised_crash_leaks_no_secret/1,
-    error_payloads_are_bounded/1
+    error_payloads_are_bounded/1,
+    errors_redact_secrets/1
 ]).
 
 all() ->
@@ -54,7 +55,8 @@ all() ->
         secrets_by_reference,
         unresolved_reference_fails_call,
         supervised_crash_leaks_no_secret,
-        error_payloads_are_bounded
+        error_payloads_are_bounded,
+        errors_redact_secrets
     ].
 
 init_per_testcase(_Name, Config) ->
@@ -535,6 +537,66 @@ error_payloads_are_bounded(_Config) ->
             auth => {oauth2, #{token_url => Url, client_id => ~"c", client_secret => ~"s"}}
         }),
     ?assertEqual(512, byte_size(TBody)),
+    mcp_stub_server:stop(Token).
+
+errors_redact_secrets(_Config) ->
+    process_flag(trap_exit, true),
+    Secret = ~"echoed-secret-0123456789",
+    Pad = binary:copy(~"x", 480),
+    Echo = <<Pad/binary, "authorization: Bearer ", Secret/binary>>,
+    Default = default_handler(),
+    Echoing = fun(Mode) ->
+        fun
+            (#{~"method" := ~"tools/call", ~"id" := Id}) when Mode =:= rpc ->
+                #{jsonrpc => ~"2.0", id => Id, error => #{code => -1, message => Echo}};
+            (#{~"method" := ~"tools/call"}) ->
+                {500, Echo};
+            (#{~"method" := _} = Req) ->
+                Default(Req);
+            (_) ->
+                #{~"access_token" => Secret, ~"expires_in" => 3600}
+        end
+    end,
+    Clean = fun(Text) ->
+        ?assertEqual(nomatch, binary:match(Text, Secret)),
+        ?assertEqual(nomatch, binary:match(Text, binary:part(Secret, 0, 6))),
+        ?assertNotEqual(nomatch, binary:match(Text, ~"[redacted]"))
+    end,
+    {ok, Http} = mcp_stub_server:start(Echoing(http)),
+    {ok, Bearer} = gakudan_mcp_client:start_link(#{
+        base_url => stub_url(Http), auth => {bearer, Secret}
+    }),
+    {error, {http_error, 500, Body}} = gakudan_mcp_client:call_tool(Bearer, ~"echo", #{}),
+    Clean(Body),
+    gakudan_mcp_client:stop(Bearer),
+    Url = stub_url(Http),
+    {ok, OAuth} = gakudan_mcp_client:start_link(#{
+        base_url => Url,
+        auth => {oauth2, #{token_url => Url, client_id => ~"c", client_secret => ~"s"}}
+    }),
+    {error, {http_error, 500, OBody}} = gakudan_mcp_client:call_tool(OAuth, ~"echo", #{}),
+    Clean(OBody),
+    gakudan_mcp_client:stop(OAuth),
+    mcp_stub_server:stop(Http),
+    {ok, Rpc} = mcp_stub_server:start(Echoing(rpc)),
+    {ok, RpcPid} = gakudan_mcp_client:start_link(#{
+        base_url => stub_url(Rpc), auth => {bearer, Secret}
+    }),
+    {error, {rpc_error, -1, Message}} = gakudan_mcp_client:call_tool(RpcPid, ~"echo", #{}),
+    Clean(Message),
+    gakudan_mcp_client:stop(RpcPid),
+    mcp_stub_server:stop(Rpc),
+    {ok, Token} = mcp_stub_server:start(fun
+        (#{~"method" := _} = Req) -> Default(Req);
+        (_) -> {401, <<Pad/binary, "client_secret=", Secret/binary>>}
+    end),
+    TUrl = stub_url(Token),
+    {error, {handshake_failed, {oauth_token_failed, {token_http_error, 401, TBody}}}} =
+        gakudan_mcp_client:start_link(#{
+            base_url => TUrl,
+            auth => {oauth2, #{token_url => TUrl, client_id => ~"c", client_secret => Secret}}
+        }),
+    Clean(TBody),
     mcp_stub_server:stop(Token).
 
 %% --- helpers ---

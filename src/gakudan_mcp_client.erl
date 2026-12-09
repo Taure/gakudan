@@ -30,7 +30,9 @@ the client's state appears in them. A result the server sends in the wrong
 shape comes back as `{error, {rpc_invalid, Type}}`, `Type` being the JSON
 type of the offending value, instead of crashing the client. Server text in
 errors (`{http_error, Code, Body}`, `{token_http_error, Code, Body}` and the
-`rpc_error` message) is cut to 512 bytes. See
+`rpc_error` message) has every occurrence of the secret sent with the request
+(bearer token, access token or client secret) replaced by `[redacted]`, then
+is cut to 512 bytes. See
 [ADR 0006](docs/adr/0006-mcp-client.md) and
 [ADR 0015](docs/adr/0015-mcp-oauth.md).
 """.
@@ -289,6 +291,13 @@ json_type(V) when is_boolean(V) -> boolean;
 json_type(null) -> null;
 json_type(_) -> other.
 
+%% A server that echoes the request (Authorization header, form body) would
+%% otherwise hand the secret back to the caller inside the error.
+bounded(Text, Secret) when is_binary(Text), is_binary(Secret), Secret =/= <<>> ->
+    truncate(binary:replace(Text, Secret, ~"[redacted]", [global]));
+bounded(Text, _) ->
+    truncate(Text).
+
 truncate(Text) when is_binary(Text), byte_size(Text) > ?MAX_ERROR_TEXT ->
     binary:part(Text, 0, ?MAX_ERROR_TEXT);
 truncate(Text) when is_binary(Text) ->
@@ -312,53 +321,53 @@ json_rpc_call(Method, Params, State) ->
         params => Params
     },
     case http_post(State1, Body) of
-        {ok, ResponseJson, State2} ->
-            interpret_response(ResponseJson, State2);
+        {ok, ResponseJson, Token, State2} ->
+            interpret_response(ResponseJson, Token, State2);
         {error, Reason, _State2} ->
             {error, Reason}
     end.
 
-interpret_response(Json, State) when is_map(Json) ->
+interpret_response(Json, Token, State) when is_map(Json) ->
     case maps:find(~"error", Json) of
         {ok, ErrObj} ->
-            {error, {rpc_error, mcp_error_code(ErrObj), mcp_error_message(ErrObj)}};
+            {error, {rpc_error, mcp_error_code(ErrObj), mcp_error_message(ErrObj, Token)}};
         error ->
             case maps:find(~"result", Json) of
                 {ok, Result} -> {ok, Result, State};
                 error -> {error, {rpc_invalid, object}}
             end
     end;
-interpret_response(Json, _State) ->
+interpret_response(Json, _Token, _State) ->
     {error, {rpc_invalid, json_type(Json)}}.
 
 mcp_error_code(#{~"code" := C}) when is_integer(C) -> C;
 mcp_error_code(_) -> 0.
 
-mcp_error_message(#{~"message" := M}) -> truncate(M);
-mcp_error_message(_) -> ~"".
+mcp_error_message(#{~"message" := M}, Token) -> bounded(M, Token);
+mcp_error_message(_, _) -> ~"".
 
 http_post(State, BodyMap) ->
     http_post(State, BodyMap, true).
 
 http_post(State, BodyMap, RetryOn401) ->
     case resolve_auth(State) of
-        {ok, AuthHeaders, State1} ->
-            case do_post(State1, BodyMap, AuthHeaders) of
+        {ok, Token, State1} ->
+            case do_post(State1, BodyMap, auth_headers(Token)) of
                 {ok, {{_, 401, _}, _Hdrs, RespBody}} ->
                     case {RetryOn401, State1#state.auth} of
                         {true, {oauth2, _}} ->
                             %% Token may have been revoked early: refetch once.
                             http_post(State1#state{token_cache = undefined}, BodyMap, false);
                         _ ->
-                            {error, {http_error, 401, truncate(RespBody)}, State1}
+                            {error, {http_error, 401, bounded(RespBody, Token)}, State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} when Code >= 200, Code < 300 ->
                     case decode_body(RespBody) of
-                        {ok, Json} -> {ok, Json, State1};
+                        {ok, Json} -> {ok, Json, Token, State1};
                         {error, Reason} -> {error, Reason, State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} ->
-                    {error, {http_error, Code, truncate(RespBody)}, State1};
+                    {error, {http_error, Code, bounded(RespBody, Token)}, State1};
                 {error, Reason} ->
                     {error, Reason, State1}
             end;
@@ -383,20 +392,22 @@ decode_body(Body) ->
     end.
 
 resolve_auth(#state{auth = none} = State) ->
-    {ok, [], State};
+    {ok, none, State};
 resolve_auth(#state{auth = {bearer, Ref}} = State) ->
     case secret(Ref) of
-        {ok, Token} -> {ok, [bearer_header(Token)], State};
+        {ok, Token} -> {ok, Token, State};
         error -> {error, {auth_unavailable, bearer}, State}
     end;
 resolve_auth(#state{auth = {oauth2, Cfg}} = State) ->
     case ensure_token(Cfg, State) of
-        {ok, Token, State1} -> {ok, [bearer_header(Token)], State1};
+        {ok, Token, State1} -> {ok, Token, State1};
         {error, Reason} -> {error, {oauth_token_failed, Reason}, State}
     end.
 
-bearer_header(Token) ->
-    {"authorization", binary_to_list(<<"Bearer ", Token/binary>>)}.
+auth_headers(none) ->
+    [];
+auth_headers(Token) ->
+    [{"authorization", binary_to_list(<<"Bearer ", Token/binary>>)}].
 
 ensure_token(Cfg, State) ->
     Now = erlang:system_time(second),
@@ -445,7 +456,7 @@ fetch_token(#{token_url := Url, client_id := Id} = Cfg, Secret, Timeout) ->
         {ok, {{_, Code, _}, _Hdrs, Body}} when Code >= 200, Code < 300 ->
             parse_token(Body);
         {ok, {{_, Code, _}, _Hdrs, Body}} ->
-            {error, {token_http_error, Code, truncate(Body)}};
+            {error, {token_http_error, Code, bounded(Body, Secret)}};
         {error, Reason} ->
             {error, Reason}
     end.
