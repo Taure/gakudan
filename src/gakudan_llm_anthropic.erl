@@ -36,12 +36,19 @@ The request body depends on the model family (`family/2`), see
 - `response_format` is sent as `output_config.format` (JSON outputs) and the
   object comes back as a JSON `text` block. Older models keep the forced
   `structured_output` tool.
+- `max_tokens` defaults to 16000, since thinking is on and counts against it,
+  and the request timeout defaults to 10 minutes.
+
+Two capabilities are checked per model id rather than per family:
+
 - `tool_choice` `any` or `{tool, Name}` is refused with
-  `{error, {unsupported, {tool_choice, Choice}}}` before any request is sent;
-  these models reject forced tool use.
-- `temperature` is dropped with a warning; these models reject non-default
-  sampling parameters.
-- `max_tokens` defaults to 16000, since thinking is on and counts against it.
+  `{error, {unsupported, {tool_choice, Choice}}}` before any request is sent
+  on the models that reject forced tool use: Claude Opus 5.5, Sonnet 5.5,
+  Fable 5.1 / 5.2 and Mythos 5.1 / 5.2 (and later 5.x releases of those
+  lines). Haiku 5.5, Opus 5, Sonnet 5 and Fable 5 accept it.
+- `temperature` is dropped on the models that reject sampling parameters
+  (every Claude 5 model, and Opus 4.7 / 4.8), with one warning per calling
+  process.
 - `thinking` and `redacted_thinking` blocks are returned as content blocks
   and must be sent back unchanged in the assistant turn, which
   `gakudan_turn` does.
@@ -53,7 +60,8 @@ Set `family => claude5 | legacy` in `Opts` when the model id does not say
 -behaviour(gakudan_llm).
 
 -export([complete/2, stream_call/3]).
--export([build_body/2, request_body/2, family/2]).
+-export([build_body/2, request_body/2, family/2, request_timeout/2]).
+-export([forced_tool_choice/2, sampling/2]).
 -export([parse_response/1, system_with_cache/1, tools_with_cache/1]).
 -export([structured_output_tool_name/0]).
 -export([api_url/1]).
@@ -71,6 +79,8 @@ Set `family => claude5 | legacy` in `Opts` when the model id does not say
 -define(DEFAULT_MAX_TOKENS, 4096).
 -define(CLAUDE5_MAX_TOKENS, 16000).
 -define(DEFAULT_TIMEOUT, 60_000).
+-define(CLAUDE5_TIMEOUT, 600_000).
+-define(MAX_WARNED_BLOCK_TYPES, 16).
 -define(STRUCTURED_OUTPUT_TOOL, ~"structured_output").
 
 complete(Req, Opts) ->
@@ -92,7 +102,7 @@ post(ApiKey, Body, Opts) ->
         {"anthropic-version", ?VERSION}
     ],
     Request = {api_url(Opts), Headers, "application/json", iolist_to_binary(json:encode(Body))},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
+    Timeout = request_timeout(maps:get(model, Body), Opts),
     case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             parse_response(RespBody);
@@ -103,24 +113,27 @@ post(ApiKey, Body, Opts) ->
     end.
 
 -doc """
-The request body to send, or an error for a request the model family cannot
-serve: `{unsupported, {tool_choice, Choice}}` for forced tool use on a
-Claude 5 model. Logs a warning when it drops `temperature`. Used by this
-module and by `gakudan_llm_vertex`.
+The request body to send, or an error for a request the model cannot serve:
+`{unsupported, {tool_choice, Choice}}` for forced tool use on a model that
+rejects it (`forced_tool_choice/2`). Drops `temperature` on a model that
+rejects sampling parameters (`sampling/2`), logging a warning once per
+calling process. Used by this module and by `gakudan_llm_vertex`.
 """.
 -spec request_body(gakudan_llm:request(), map()) -> {ok, map()} | {error, term()}.
 request_body(#{model := Model} = Req, Opts) ->
-    case {family(Model, Opts), maps:get(tool_choice, Req, undefined)} of
-        {claude5, Choice} when Choice =:= any; is_tuple(Choice) ->
+    Choice = maps:get(tool_choice, Req, undefined),
+    Forced = Choice =:= any orelse is_tuple(Choice),
+    case {Forced andalso not forced_tool_choice(Model, Opts), sampling(Model, Opts)} of
+        {true, _} ->
             {error, {unsupported, {tool_choice, Choice}}};
-        {claude5, _} when is_map_key(temperature, Req) ->
-            ?LOG_WARNING(#{
+        {false, false} when is_map_key(temperature, Req) ->
+            warn_once(temperature_dropped, #{
                 event => gakudan_llm_temperature_dropped,
                 model => Model,
                 temperature => maps:get(temperature, Req)
             }),
-            {ok, build_body(Req, Opts)};
-        _ ->
+            {ok, build_body(maps:remove(temperature, Req), Opts)};
+        {false, _} ->
             {ok, build_body(Req, Opts)}
     end.
 
@@ -132,26 +145,94 @@ model ids. `family => claude5 | legacy` in `Opts` overrides the guess.
 -spec family(binary(), map()) -> family().
 family(_Model, #{family := Family}) when Family =:= claude5; Family =:= legacy ->
     Family;
-family(Model, _Opts) when is_binary(Model) ->
-    case major(Model) of
-        N when N >= 5 -> claude5;
+family(Model, _Opts) ->
+    case version(Model) of
+        {_Line, Major, _Minor} when Major >= 5 -> claude5;
         _ -> legacy
-    end;
-family(_Model, _Opts) ->
-    legacy.
-
-major(Model) ->
-    case binary:split(Model, ~"claude-") of
-        [_, Rest] -> first_version(binary:split(Rest, [~"-", ~"@", ~"."], [global]));
-        _ -> 0
     end.
 
-first_version([]) ->
-    0;
-first_version([Part | Rest]) ->
-    case string:to_integer(Part) of
-        {N, <<>>} when is_integer(N), N < 100 -> N;
-        _ -> first_version(Rest)
+-doc """
+Whether the model accepts forced tool use (`tool_choice` `any` or
+`{tool, Name}`). False for Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and later
+and Mythos 5.1 and later in the 5 series. An id that names no Claude model
+version follows `family`: `claude5` is treated as rejecting it.
+""".
+-spec forced_tool_choice(binary(), map()) -> boolean().
+forced_tool_choice(Model, Opts) ->
+    case version(Model) of
+        {Line, 5, Minor} when Line =:= fable; Line =:= mythos -> Minor < 1;
+        {Line, 5, Minor} when Line =:= opus; Line =:= sonnet -> Minor < 5;
+        {_Line, Major, _Minor} when Major > 0 -> true;
+        unknown -> family(Model, Opts) =:= legacy
+    end.
+
+-doc """
+Whether the model accepts sampling parameters (`temperature`). False for
+every Claude model of major version 5 and later and for Opus 4.7 and 4.8.
+An id that names no Claude model version follows `family`.
+""".
+-spec sampling(binary(), map()) -> boolean().
+sampling(Model, Opts) ->
+    case version(Model) of
+        {_Line, Major, _Minor} when Major >= 5 -> false;
+        {opus, 4, Minor} -> Minor < 7;
+        {_Line, Major, _Minor} when Major > 0 -> true;
+        unknown -> family(Model, Opts) =:= legacy
+    end.
+
+-doc """
+The HTTP timeout in milliseconds: `timeout` from `Opts`, else 10 minutes
+for the `claude5` family, whose thinking turns run long, and 60 seconds for
+the rest.
+""".
+-spec request_timeout(binary(), map()) -> pos_integer().
+request_timeout(Model, Opts) ->
+    case {maps:get(timeout, Opts, undefined), family(Model, Opts)} of
+        {T, _} when is_integer(T), T > 0 -> T;
+        {_, claude5} -> ?CLAUDE5_TIMEOUT;
+        {_, legacy} -> ?DEFAULT_TIMEOUT
+    end.
+
+%% `claude-<line>-<major>[-<minor>]` and the older `claude-<major>-<minor>-<line>`,
+%% with any platform prefix and date or `@` snapshot suffix.
+version(Model) when is_binary(Model) ->
+    case binary:split(Model, ~"claude-") of
+        [_, Rest] -> version(binary:split(Rest, [~"-", ~"@", ~"."], [global]), undefined, []);
+        _ -> unknown
+    end;
+version(_Model) ->
+    unknown.
+
+version([], Line, [Minor, Major | _]) when Line =/= undefined -> {Line, Major, Minor};
+version([], Line, [Major]) when Line =/= undefined -> {Line, Major, 0};
+version([], _Line, _Numbers) ->
+    unknown;
+version([Part | Rest], Line, Numbers) ->
+    case {line(Part), string:to_integer(Part)} of
+        {undefined, {N, <<>>}} when is_integer(N), N < 100, length(Numbers) < 2 ->
+            version(Rest, Line, [N | Numbers]);
+        {undefined, _} ->
+            version(Rest, Line, Numbers);
+        {L, _} when Line =:= undefined ->
+            version(Rest, L, Numbers);
+        {_, _} ->
+            version(Rest, Line, Numbers)
+    end.
+
+line(~"opus") -> opus;
+line(~"sonnet") -> sonnet;
+line(~"haiku") -> haiku;
+line(~"fable") -> fable;
+line(~"mythos") -> mythos;
+line(_) -> undefined.
+
+warn_once(Key, Report) ->
+    case get({?MODULE, Key}) of
+        undefined ->
+            put({?MODULE, Key}, warned),
+            ?LOG_WARNING(Report);
+        warned ->
+            ok
     end.
 
 -doc """
@@ -277,14 +358,15 @@ normalise_message(#{role := R, content := C}) when is_list(C) ->
 
 -doc "Decode an Anthropic JSON response into a gakudan response.".
 parse_response(Body) ->
-    Decoded = json:decode(Body),
+    #{} = Decoded = json:decode(Body),
     Content = maps:get(~"content", Decoded, []),
     Stop = maps:get(~"stop_reason", Decoded, ~"end_turn"),
     Blocks = [parse_block(B) || B <- Content],
-    Base = #{
+    Base0 = #{
         stop_reason => stop_reason_to_atom(Stop),
         content => Blocks
     },
+    Base = with_stop_details(Base0, maps:get(~"stop_details", Decoded, undefined)),
     case maps:get(~"usage", Decoded, undefined) of
         undefined -> {ok, Base};
         Usage -> {ok, Base#{usage => parse_usage(Usage)}}
@@ -325,7 +407,29 @@ parse_block(#{~"type" := ~"thinking", ~"thinking" := T, ~"signature" := S}) ->
 parse_block(#{~"type" := ~"redacted_thinking", ~"data" := D}) ->
     #{type => redacted_thinking, data => D};
 parse_block(Other) ->
-    Other.
+    unknown_block(Other).
+
+%% Kept as received so the turn can be replayed; warned once per type and
+%% calling process, for a bounded number of types.
+unknown_block(Block) ->
+    Type =
+        case Block of
+            #{~"type" := T} when is_binary(T) -> binary:part(T, 0, min(byte_size(T), 64));
+            _ -> undefined
+        end,
+    Seen =
+        case get({?MODULE, block_types}) of
+            L when is_list(L) -> L;
+            _ -> []
+        end,
+    case lists:member(Type, Seen) orelse length(Seen) >= ?MAX_WARNED_BLOCK_TYPES of
+        true ->
+            Block;
+        false ->
+            put({?MODULE, block_types}, [Type | Seen]),
+            ?LOG_WARNING(#{event => gakudan_llm_unknown_block, type => Type}),
+            Block
+    end.
 
 api_url(Opts) ->
     to_list(maps:get(base_url, Opts, ?DEFAULT_BASE_URL)) ++ ?MESSAGES_PATH.
@@ -357,6 +461,7 @@ ensure_inets() ->
 -type stream_acc() :: #{
     blocks := #{non_neg_integer() => content_block_acc()},
     stop_reason := undefined | atom(),
+    stop_details => map(),
     usage := map()
 }.
 
@@ -390,7 +495,7 @@ stream_post(ApiKey, Body, Req, Opts, Subscriber) ->
         {"accept", "text/event-stream"}
     ],
     Request = {api_url(Opts), Headers, "application/json", iolist_to_binary(json:encode(Body))},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
+    Timeout = request_timeout(maps:get(model, Req), Opts),
     Ref = maps:get(stream_request_id, Opts),
     Subscriber ! {gakudan_llm_stream, Ref, {start, #{model => maps:get(model, Req)}}},
     case
@@ -504,7 +609,7 @@ apply_anthropic_event(
             #{~"type" := ~"redacted_thinking", ~"data" := D} when is_binary(D) ->
                 #{type => redacted_thinking, data => D};
             Other ->
-                Other
+                unknown_block(Other)
         end,
     Blocks = (maps:get(blocks, Acc))#{Idx => NewBlock},
     Acc#{blocks => Blocks};
@@ -521,8 +626,11 @@ apply_anthropic_event(#{~"type" := ~"content_block_stop"}, Acc) ->
 apply_anthropic_event(#{~"type" := ~"message_delta"} = E, Acc) ->
     Acc1 =
         case maps:get(~"delta", E, #{}) of
-            #{~"stop_reason" := SR} when is_binary(SR) ->
-                Acc#{stop_reason => stop_reason_to_atom(SR)};
+            #{~"stop_reason" := SR} = Delta when is_binary(SR) ->
+                with_stop_details(
+                    Acc#{stop_reason => stop_reason_to_atom(SR)},
+                    maps:get(~"stop_details", Delta, undefined)
+                );
             _ ->
                 Acc
         end,
@@ -614,7 +722,7 @@ order; tool_use blocks have their accumulated `partial_json` decoded
 into the final `input` map.
 """.
 -spec finalise(stream_acc()) -> gakudan_llm:response().
-finalise(#{blocks := Blocks, stop_reason := SR, usage := Usage}) ->
+finalise(#{blocks := Blocks, stop_reason := SR, usage := Usage} = Acc) ->
     Indices = lists:sort(maps:keys(Blocks)),
     Content = [block_to_response(maps:get(I, Blocks)) || I <- Indices],
     Stop =
@@ -622,11 +730,30 @@ finalise(#{blocks := Blocks, stop_reason := SR, usage := Usage}) ->
             undefined -> end_turn;
             S -> S
         end,
-    #{
+    Resp = #{
         stop_reason => Stop,
         content => Content,
         usage => Usage
-    }.
+    },
+    case Acc of
+        #{stop_details := Details} -> Resp#{stop_details => Details};
+        _ -> Resp
+    end.
+
+%% Only the refusal category and explanation, as bounded binaries: the
+%% upstream may be an untrusted gateway.
+with_stop_details(Map, #{} = Details) ->
+    Map#{
+        stop_details => #{
+            category => short_text(maps:get(~"category", Details, null), 64),
+            explanation => short_text(maps:get(~"explanation", Details, null), 1024)
+        }
+    };
+with_stop_details(Map, _) ->
+    Map.
+
+short_text(T, Max) when is_binary(T), is_integer(Max) -> binary:part(T, 0, min(byte_size(T), Max));
+short_text(_, _Max) -> null.
 
 block_to_response(#{type := text, text := T}) ->
     #{type => text, text => T};

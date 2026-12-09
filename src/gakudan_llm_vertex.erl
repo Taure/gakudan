@@ -33,7 +33,6 @@ bundle a Google ADC/OAuth implementation.
 -export([vertex_body/2, endpoint/4]).
 
 -define(ANTHROPIC_VERSION, ~"vertex-2023-10-16").
--define(DEFAULT_TIMEOUT, 60_000).
 
 complete(Req, Opts) ->
     case config(Opts) of
@@ -43,14 +42,16 @@ complete(Req, Opts) ->
 
 do_complete(#{model := Model} = Req, Opts, Project, Location, Token) ->
     case body(Req, Opts) of
-        {ok, Body} -> post(Body, Opts, endpoint(Project, Location, Model, "rawPredict"), Token);
-        {error, _} = Err -> Err
+        {ok, Body} ->
+            post(Body, Model, Opts, endpoint(Project, Location, Model, "rawPredict"), Token);
+        {error, _} = Err ->
+            Err
     end.
 
-post(Body, Opts, Url, Token) ->
+post(Body, Model, Opts, Url, Token) ->
     ok = ensure_inets(),
     Request = {Url, auth_headers(Token), "application/json", iolist_to_binary(json:encode(Body))},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
+    Timeout = gakudan_llm_anthropic:request_timeout(Model, Opts),
     case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             gakudan_llm_anthropic:parse_response(RespBody);
@@ -84,7 +85,7 @@ stream_post(Body, Model, Opts, Url, Token, Subscriber) ->
     ok = ensure_inets(),
     Headers = [{"accept", "text/event-stream"} | auth_headers(Token)],
     Request = {Url, Headers, "application/json", iolist_to_binary(json:encode(Body))},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
+    Timeout = gakudan_llm_anthropic:request_timeout(Model, Opts),
     Ref = maps:get(stream_request_id, Opts),
     Subscriber ! {gakudan_llm_stream, Ref, {start, #{model => Model}}},
     case

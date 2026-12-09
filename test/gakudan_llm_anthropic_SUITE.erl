@@ -3,6 +3,7 @@
 -include_lib("stdlib/include/assert.hrl").
 
 -export([all/0]).
+-export([log/2]).
 -export([
     empty_system_passes_through/1,
     non_empty_system_gets_cache_control/1,
@@ -37,7 +38,13 @@
     claude5_refuses_forced_tool_choice/1,
     thinking_blocks_parse_and_replay/1,
     stream_accumulates_thinking/1,
-    stream_keeps_unknown_blocks/1
+    stream_keeps_unknown_blocks/1,
+    forced_tool_choice_per_model/1,
+    sampling_per_model/1,
+    temperature_warning_once/1,
+    unknown_block_warning_once/1,
+    timeout_per_family/1,
+    refusal_stop_details_parsed/1
 ]).
 
 all() ->
@@ -75,7 +82,13 @@ all() ->
         claude5_refuses_forced_tool_choice,
         thinking_blocks_parse_and_replay,
         stream_accumulates_thinking,
-        stream_keeps_unknown_blocks
+        stream_keeps_unknown_blocks,
+        forced_tool_choice_per_model,
+        sampling_per_model,
+        temperature_warning_once,
+        unknown_block_warning_once,
+        timeout_per_family,
+        refusal_stop_details_parsed
     ].
 
 empty_system_passes_through(_Config) ->
@@ -751,6 +764,165 @@ stream_keeps_unknown_blocks(_Config) ->
     ],
     #{content := Content} = gakudan_llm_anthropic:finalise(apply_all(Events)),
     ?assertEqual([Block], Content).
+
+forced_tool_choice_per_model(_Config) ->
+    Refused = [
+        ~"claude-opus-5-5",
+        ~"claude-sonnet-5-5",
+        ~"claude-fable-5-1",
+        ~"claude-fable-5-2",
+        ~"claude-mythos-5-1",
+        ~"claude-mythos-5-2",
+        ~"us.anthropic.claude-opus-5-5",
+        ~"claude-sonnet-5-5@20261101"
+    ],
+    Accepted = [
+        ~"claude-haiku-5-5",
+        ~"claude-opus-5",
+        ~"claude-sonnet-5",
+        ~"claude-fable-5",
+        ~"claude-opus-4-8",
+        ~"claude-opus-4-7",
+        ~"claude-sonnet-4-6",
+        ~"claude-3-5-sonnet-20241022",
+        ~"stub"
+    ],
+    Req = (claude5_req())#{tool_choice => any},
+    [
+        ?assertEqual(
+            {error, {unsupported, {tool_choice, any}}},
+            gakudan_llm_anthropic:request_body(Req#{model => M}, #{}),
+            M
+        )
+     || M <- Refused
+    ],
+    [
+        ?assertMatch(
+            {ok, #{tool_choice := #{type := ~"any"}}},
+            gakudan_llm_anthropic:request_body(Req#{model => M}, #{}),
+            M
+        )
+     || M <- Accepted
+    ],
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, any}}},
+        gakudan_llm_anthropic:request_body(Req#{model => ~"house"}, #{family => claude5})
+    ).
+
+sampling_per_model(_Config) ->
+    Dropped = [
+        ~"claude-haiku-5-5",
+        ~"claude-sonnet-5-5",
+        ~"claude-sonnet-5",
+        ~"claude-opus-5-5",
+        ~"claude-opus-5",
+        ~"claude-fable-5-2",
+        ~"claude-mythos-5-1",
+        ~"claude-opus-4-8",
+        ~"claude-opus-4-7"
+    ],
+    Kept = [
+        ~"claude-opus-4-6",
+        ~"claude-sonnet-4-6",
+        ~"claude-haiku-4-5",
+        ~"claude-3-5-sonnet-20241022",
+        ~"stub"
+    ],
+    Req = (claude5_req())#{temperature => 0.3},
+    Temperature = fun(M) ->
+        {ok, Body} = gakudan_llm_anthropic:request_body(Req#{model => M}, #{}),
+        maps:get(temperature, Body, dropped)
+    end,
+    [?assertEqual(dropped, Temperature(M), M) || M <- Dropped],
+    [?assertEqual(0.3, Temperature(M), M) || M <- Kept],
+    {ok, Legacy48} = gakudan_llm_anthropic:request_body(Req#{model => ~"claude-opus-4-8"}, #{}),
+    ?assertEqual(4096, maps:get(max_tokens, Legacy48)).
+
+temperature_warning_once(_Config) ->
+    Req = (claude5_req())#{temperature => 0.3},
+    Logs = in_fresh_process(fun() ->
+        [{ok, _} = gakudan_llm_anthropic:request_body(Req, #{}) || _ <- [1, 2, 3]]
+    end),
+    ?assertEqual(1, count_events(gakudan_llm_temperature_dropped, Logs)).
+
+unknown_block_warning_once(_Config) ->
+    Raw = iolist_to_binary(
+        json:encode(#{
+            ~"content" => [
+                #{~"type" => ~"novel"}, #{~"type" => ~"novel"}, #{~"type" => ~"other"}
+            ],
+            ~"stop_reason" => ~"end_turn"
+        })
+    ),
+    Logs = in_fresh_process(fun() ->
+        [{ok, _} = gakudan_llm_anthropic:parse_response(Raw) || _ <- [1, 2]]
+    end),
+    ?assertEqual(2, count_events(gakudan_llm_unknown_block, Logs)).
+
+timeout_per_family(_Config) ->
+    ?assertEqual(600000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-5-5", #{})),
+    ?assertEqual(60000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-4-6", #{})),
+    ?assertEqual(
+        5000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-5-5", #{timeout => 5000})
+    ).
+
+refusal_stop_details_parsed(_Config) ->
+    Raw = iolist_to_binary(
+        json:encode(#{
+            ~"content" => [],
+            ~"stop_reason" => ~"refusal",
+            ~"stop_details" => #{
+                ~"type" => ~"refusal", ~"category" => ~"cyber", ~"explanation" => null
+            }
+        })
+    ),
+    ?assertEqual(
+        {ok, #{
+            stop_reason => refusal,
+            content => [],
+            stop_details => #{category => ~"cyber", explanation => null}
+        }},
+        gakudan_llm_anthropic:parse_response(Raw)
+    ),
+    Events = [
+        #{
+            ~"type" => ~"message_delta",
+            ~"delta" => #{
+                ~"stop_reason" => ~"refusal", ~"stop_details" => #{~"category" => ~"bio"}
+            }
+        }
+    ],
+    ?assertMatch(
+        #{stop_reason := refusal, stop_details := #{category := ~"bio"}},
+        gakudan_llm_anthropic:finalise(apply_all(Events))
+    ).
+
+log(Event, #{config := #{pid := Pid}}) ->
+    Pid ! {captured_log, Event}.
+
+in_fresh_process(Fun) ->
+    Self = self(),
+    Id = list_to_atom("capture_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    ok = logger:add_handler(Id, ?MODULE, #{level => all, config => #{pid => Self}}),
+    try
+        {Pid, Mon} = spawn_monitor(Fun),
+        receive
+            {'DOWN', Mon, process, Pid, normal} -> ok
+        after 5000 -> ct:fail(worker_stuck)
+        end,
+        drain([])
+    after
+        logger:remove_handler(Id)
+    end.
+
+drain(Acc) ->
+    receive
+        {captured_log, Event} -> drain([Event | Acc])
+    after 100 -> lists:reverse(Acc)
+    end.
+
+count_events(Name, Logs) ->
+    length([E || #{msg := {report, #{event := N}}} = E <- Logs, N =:= Name]).
 
 claude5_req() ->
     #{
