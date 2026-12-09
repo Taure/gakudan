@@ -57,7 +57,8 @@ it is safe to run without Docker. Connection is overridable via
     claim_oversized_refused_unread/1,
     claim_refusal_self_heals/1,
     ckpt_rollback_turn_column_edit/1,
-    ckpt_seal_inventory_mismatch/1
+    ckpt_seal_inventory_mismatch/1,
+    statem_restart_tampered_stops/1
 ]).
 
 -define(REPO, gakudan_test_repo).
@@ -105,7 +106,8 @@ all() ->
         claim_oversized_refused_unread,
         claim_refusal_self_heals,
         ckpt_rollback_turn_column_edit,
-        ckpt_seal_inventory_mismatch
+        ckpt_seal_inventory_mismatch,
+        statem_restart_tampered_stops
     ].
 
 %%----------------------------------------------------------------------
@@ -827,6 +829,34 @@ ckpt_rollback_turn_column_edit(_Config) ->
         ?REPO, ~"UPDATE gakudan_steps SET turn = 0 WHERE run_id = $1", [RunId]
     ),
     ?assertEqual({error, snapshot_rolled_back}, gakudan_checkpointer:load_snapshot(H, RunId)).
+
+statem_restart_tampered_stops(_Config) ->
+    application:set_env(gakudan, default_checkpointer, {gakudan_checkpointer_kura, ckpt_opts()}),
+    {ok, _} = application:ensure_all_started(gakudan),
+    {ok, Sup, RunId} = gakudan:start_run(#{
+        agents => [agent_a_mod],
+        router => {gakudan_router_round_robin, #{}},
+        llm => {gakudan_llm_stub, #{}},
+        max_turns => 1
+    }),
+    {ok, idle} = gakudan:status(RunId),
+    #{rows := [#{data := Data}]} = kura_db:query(
+        ?REPO, ~"SELECT data FROM gakudan_runs WHERE run_id = $1", [RunId]
+    ),
+    Forged = binary:copy(~"0", 64),
+    ok = set_column(~"gakudan_runs", ~"mac", Forged, ~"run_id", RunId),
+    SupRef = erlang:monitor(process, Sup),
+    {run_statem, Statem, _, _} = lists:keyfind(run_statem, 1, supervisor:which_children(Sup)),
+    exit(Statem, kill),
+    receive
+        {'DOWN', SupRef, process, _, _} -> ok
+    after 5000 -> ct:fail(run_not_stopped)
+    end,
+    ?assertEqual({error, not_found}, gakudan_registry:lookup(RunId)),
+    ?assertMatch(
+        #{rows := [#{data := Data, mac := Forged}]},
+        kura_db:query(?REPO, ~"SELECT data, mac FROM gakudan_runs WHERE run_id = $1", [RunId])
+    ).
 
 %%----------------------------------------------------------------------
 %% Helpers
