@@ -132,6 +132,10 @@ loop(Ctx, Msgs, N, Usage) ->
             Req = maps:merge(Base, maps:remove(validator, RequestOptions)),
             StructuredSchema = maps:get(response_format, RequestOptions, undefined),
             case complete_with_idempotency(Ctx, N, Req) of
+                {ok, #{stop_reason := refusal} = Resp} ->
+                    error({llm_error, {refusal, maps:get(stop_details, Resp, undefined)}});
+                {ok, #{stop_reason := max_tokens} = Resp} ->
+                    error({llm_error, {max_tokens, maps:get(usage, Resp, undefined)}});
                 {ok, #{content := Content} = Resp} ->
                     Usage1 = add_usage(Usage, Resp),
                     Stop = maps:get(stop_reason, Resp, end_turn),
