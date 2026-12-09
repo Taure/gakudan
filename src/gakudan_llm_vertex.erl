@@ -26,6 +26,11 @@ Sonnet 4.6 and earlier; newer models are served only from `global` and the
 provide `token_fun` (a `fun/0` returning a fresh token, recommended) or a
 static `access_token`, or set `GOOGLE_VERTEX_TOKEN`. gakudan does not
 bundle a Google ADC/OAuth implementation.
+
+`project`, `location` and the model id are checked before the URL is built,
+so none of them can redirect the request (and the bearer token) to another
+host: a value outside the GCP naming rules returns
+`{error, {bad_config, bad_project | bad_location | bad_model}}`.
 """.
 
 -behaviour(gakudan_llm).
@@ -37,7 +42,7 @@ bundle a Google ADC/OAuth implementation.
 -define(DEFAULT_TIMEOUT, 60_000).
 
 complete(Req, Opts) ->
-    case config(Opts) of
+    case config(Req, Opts) of
         {error, _} = Err -> Err;
         {ok, {Project, Location, Token}} -> do_complete(Req, Opts, Project, Location, Token)
     end.
@@ -61,7 +66,7 @@ do_complete(#{model := Model} = Req, Opts, Project, Location, Token) ->
 -spec stream_call(gakudan_llm:request(), map(), pid()) ->
     {ok, gakudan_llm:response()} | {error, term()}.
 stream_call(Req, Opts, Subscriber) ->
-    case config(Opts) of
+    case config(Req, Opts) of
         {error, _} = Err ->
             Err;
         {ok, {Project, Location, Token}} ->
@@ -155,27 +160,48 @@ host(Region) -> binary_to_list(Region) ++ "-aiplatform.googleapis.com".
 auth_headers(Token) ->
     [{"authorization", "Bearer " ++ binary_to_list(Token)}].
 
-config(Opts) ->
-    case {project(Opts), location(Opts), token(Opts)} of
-        {undefined, _, _} -> {error, {bad_config, missing_project}};
-        {_, undefined, _} -> {error, {bad_config, missing_location}};
-        {_, _, undefined} -> {error, {bad_config, missing_access_token}};
-        {Project, Location, Token} -> {ok, {Project, Location, Token}}
+config(Req, Opts) ->
+    maybe
+        {ok, Project} ?= project(Opts),
+        {ok, Location} ?= location(Opts),
+        ok ?= model(Req),
+        {ok, Token} ?= token(Opts),
+        {ok, {Project, Location, Token}}
     end.
 
-project(#{project := P}) when is_binary(P) -> P;
-project(_) -> undefined.
+project(#{project := P}) when is_binary(P) ->
+    valid(P, ~B"\A[a-z][a-z0-9-]{4,28}[a-z0-9]\z", bad_project);
+project(_) ->
+    {error, {bad_config, missing_project}}.
 
-location(#{location := L}) when is_binary(L) -> L;
-location(_) -> undefined.
+location(#{location := L}) when L =:= ~"global"; L =:= ~"us"; L =:= ~"eu" ->
+    {ok, L};
+location(#{location := L}) when is_binary(L) ->
+    valid(L, ~B"\A[a-z]+-[a-z]+[0-9]+\z", bad_location);
+location(_) ->
+    {error, {bad_config, missing_location}}.
 
-token(#{token_fun := F}) when is_function(F, 0) -> F();
-token(#{access_token := T}) when is_binary(T) -> T;
+model(#{model := M}) when is_binary(M) ->
+    case valid(M, ~B"\A[A-Za-z0-9._@-]+\z", bad_model) of
+        {ok, _} -> ok;
+        Err -> Err
+    end;
+model(_) ->
+    {error, {bad_config, bad_model}}.
+
+valid(Value, Pattern, Reason) ->
+    case re:run(Value, Pattern, [{capture, none}]) of
+        match -> {ok, Value};
+        nomatch -> {error, {bad_config, Reason}}
+    end.
+
+token(#{token_fun := F}) when is_function(F, 0) -> {ok, F()};
+token(#{access_token := T}) when is_binary(T) -> {ok, T};
 token(_) ->
     case os:getenv("GOOGLE_VERTEX_TOKEN") of
-        false -> undefined;
-        "" -> undefined;
-        Val -> list_to_binary(Val)
+        false -> {error, {bad_config, missing_access_token}};
+        "" -> {error, {bad_config, missing_access_token}};
+        Val -> {ok, list_to_binary(Val)}
     end.
 
 ensure_inets() ->

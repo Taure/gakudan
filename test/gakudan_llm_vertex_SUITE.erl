@@ -2,7 +2,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
--export([all/0, init_per_suite/1]).
+-export([all/0, init_per_suite/1, end_per_suite/1]).
 -export([
     body_drops_model_adds_version/1,
     body_keeps_messages_and_system/1,
@@ -10,7 +10,11 @@
     endpoint_hosts/1,
     requires_project/1,
     requires_location/1,
-    requires_token/1
+    requires_token/1,
+    rejects_bad_location/1,
+    rejects_bad_project/1,
+    rejects_bad_model/1,
+    accepts_valid_config/1
 ]).
 
 all() ->
@@ -21,12 +25,19 @@ all() ->
         endpoint_hosts,
         requires_project,
         requires_location,
-        requires_token
+        requires_token,
+        rejects_bad_location,
+        rejects_bad_project,
+        rejects_bad_model,
+        accepts_valid_config
     ].
 
 init_per_suite(Config) ->
     os:unsetenv("GOOGLE_VERTEX_TOKEN"),
     Config.
+
+end_per_suite(_Config) ->
+    ok.
 
 req() ->
     #{
@@ -84,11 +95,90 @@ requires_project(_Config) ->
 requires_location(_Config) ->
     ?assertEqual(
         {error, {bad_config, missing_location}},
-        gakudan_llm_vertex:complete(req(), #{project => ~"p"})
+        gakudan_llm_vertex:complete(req(), #{project => ~"my-project"})
     ).
 
 requires_token(_Config) ->
     ?assertEqual(
         {error, {bad_config, missing_access_token}},
-        gakudan_llm_vertex:complete(req(), #{project => ~"p", location => ~"l"})
+        gakudan_llm_vertex:complete(req(), #{project => ~"my-project", location => ~"global"})
     ).
+
+opts(Overrides) ->
+    maps:merge(
+        #{
+            project => ~"my-project",
+            location => ~"europe-west1",
+            token_fun => fun() -> error(token_requested) end
+        },
+        Overrides
+    ).
+
+rejects_bad_location(_Config) ->
+    Bad = [
+        ~"evil.example/x?",
+        ~"u@evil.example/",
+        ~"europe-west1\n",
+        ~"europe-west1.evil.example",
+        ~"Europe-West1",
+        ~"europe-west",
+        ~"",
+        ~"global\n"
+    ],
+    [
+        ?assertEqual(
+            {error, {bad_config, bad_location}},
+            gakudan_llm_vertex:complete(req(), opts(#{location => L})),
+            L
+        )
+     || L <- Bad
+    ],
+    ?assertEqual(
+        {error, {bad_config, bad_location}},
+        gakudan_llm_vertex:stream_call(req(), opts(#{location => ~"evil.example/x?"}), self())
+    ).
+
+rejects_bad_project(_Config) ->
+    Bad = [
+        ~"proj",
+        ~"my-project\n",
+        ~"my-project/../x",
+        ~"My-project",
+        ~"1my-project",
+        ~"my-project-",
+        ~"a-very-long-project-identifier-x"
+    ],
+    [
+        ?assertEqual(
+            {error, {bad_config, bad_project}},
+            gakudan_llm_vertex:complete(req(), opts(#{project => P})),
+            P
+        )
+     || P <- Bad
+    ].
+
+rejects_bad_model(_Config) ->
+    Bad = [~"claude-x\n", ~"claude/../x", ~"claude-x?y", ~"claude x", ~"claude:x", ~""],
+    [
+        ?assertEqual(
+            {error, {bad_config, bad_model}},
+            gakudan_llm_vertex:complete((req())#{model := M}, opts(#{})),
+            M
+        )
+     || M <- Bad
+    ].
+
+accepts_valid_config(_Config) ->
+    Valid = [
+        {~"global", ~"claude-sonnet-4-6"},
+        {~"us", ~"claude-3-5-sonnet-v2@20241022"},
+        {~"eu", ~"claude-opus-4-1@20250805"},
+        {~"us-east5", ~"claude.x_y"}
+    ],
+    [
+        ?assertError(
+            token_requested,
+            gakudan_llm_vertex:complete((req())#{model := M}, opts(#{location => L}))
+        )
+     || {L, M} <- Valid
+    ].
