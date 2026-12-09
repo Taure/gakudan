@@ -159,8 +159,8 @@ The backends re-resolve these from the environment when absent, so a resumed
 run still authenticates. See [ADR 0003](docs/adr/0003-checkpointer-behaviour.md).
 """.
 -spec redact_config(map()) -> map().
-redact_config(#{llm := Spec} = Config) ->
-    Config#{llm => redact_spec(Spec)};
+redact_config(Config) when is_map(Config) ->
+    redact_nested(Config);
 redact_config(Config) ->
     Config.
 
@@ -170,11 +170,7 @@ redact_snapshot(Snapshot) ->
     Snapshot.
 
 redact_spec({Mod, Opts}) when is_map(Opts) ->
-    {Mod, redact_opts(Opts)};
-redact_spec({Mod, Opts}) when is_list(Opts) ->
-    {Mod, redact_nested(Opts)};
-redact_spec(Spec) ->
-    Spec.
+    {Mod, redact_opts(Opts)}.
 
 -doc "Strip credential-bearing keys from one LLM opts map, recursively.".
 -spec redact_opts(map()) -> map().
