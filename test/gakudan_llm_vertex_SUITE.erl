@@ -14,8 +14,12 @@
     rejects_bad_location/1,
     rejects_bad_project/1,
     rejects_bad_model/1,
-    accepts_valid_config/1
+    accepts_valid_config/1,
+    endpoint_validates/1,
+    rejects_bad_token/1,
+    bad_token_not_logged/1
 ]).
+-export([log/2]).
 
 all() ->
     [
@@ -29,7 +33,10 @@ all() ->
         rejects_bad_location,
         rejects_bad_project,
         rejects_bad_model,
-        accepts_valid_config
+        accepts_valid_config,
+        endpoint_validates,
+        rejects_bad_token,
+        bad_token_not_logged
     ].
 
 init_per_suite(Config) ->
@@ -59,29 +66,34 @@ body_keeps_messages_and_system(_Config) ->
     ?assert(maps:is_key(max_tokens, Body)).
 
 endpoint_urls(_Config) ->
-    Raw = gakudan_llm_vertex:endpoint(~"proj", ~"europe-west1", ~"claude-x", "rawPredict"),
+    {ok, Raw} = gakudan_llm_vertex:endpoint(~"proj-1", ~"europe-west1", ~"claude-x", "rawPredict"),
     ?assertEqual(
-        "https://europe-west1-aiplatform.googleapis.com/v1/projects/proj/locations/"
+        "https://europe-west1-aiplatform.googleapis.com/v1/projects/proj-1/locations/"
         "europe-west1/publishers/anthropic/models/claude-x:rawPredict",
         Raw
     ),
-    Stream = gakudan_llm_vertex:endpoint(~"proj", ~"us-east5", ~"claude-x", "streamRawPredict"),
+    {ok, Stream} = gakudan_llm_vertex:endpoint(
+        ~"proj-1", ~"us-east5", ~"claude-x", "streamRawPredict"
+    ),
     ?assert(string:find(Stream, ":streamRawPredict") =/= nomatch).
 
 endpoint_hosts(_Config) ->
-    Url = fun(Loc) -> gakudan_llm_vertex:endpoint(~"proj", Loc, ~"claude-x", "rawPredict") end,
+    Url = fun(Loc) ->
+        {ok, U} = gakudan_llm_vertex:endpoint(~"proj-1", Loc, ~"claude-x", "rawPredict"),
+        U
+    end,
     ?assertEqual(
-        "https://aiplatform.googleapis.com/v1/projects/proj/locations/global"
+        "https://aiplatform.googleapis.com/v1/projects/proj-1/locations/global"
         "/publishers/anthropic/models/claude-x:rawPredict",
         Url(~"global")
     ),
     ?assertEqual(
-        "https://aiplatform.eu.rep.googleapis.com/v1/projects/proj/locations/eu"
+        "https://aiplatform.eu.rep.googleapis.com/v1/projects/proj-1/locations/eu"
         "/publishers/anthropic/models/claude-x:rawPredict",
         Url(~"eu")
     ),
     ?assertEqual(
-        "https://aiplatform.us.rep.googleapis.com/v1/projects/proj/locations/us"
+        "https://aiplatform.us.rep.googleapis.com/v1/projects/proj-1/locations/us"
         "/publishers/anthropic/models/claude-x:rawPredict",
         Url(~"us")
     ).
@@ -182,3 +194,69 @@ accepts_valid_config(_Config) ->
         )
      || {L, M} <- Valid
     ].
+
+endpoint_validates(_Config) ->
+    Ep = fun(P, L, M, A) -> gakudan_llm_vertex:endpoint(P, L, M, A) end,
+    ?assertEqual(
+        {error, {bad_config, bad_project}},
+        Ep(~"evil.example/x?", ~"global", ~"claude-x", "rawPredict")
+    ),
+    ?assertEqual(
+        {error, {bad_config, bad_location}},
+        Ep(~"proj-1", ~"evil.example/x?", ~"claude-x", "rawPredict")
+    ),
+    ?assertEqual(
+        {error, {bad_config, bad_model}},
+        Ep(~"proj-1", ~"global", ~"claude/../x", "rawPredict")
+    ),
+    ?assertEqual(
+        {error, {bad_config, bad_action}},
+        Ep(~"proj-1", ~"global", ~"claude-x", "predict?x=1")
+    ),
+    ?assertEqual(
+        {error, {bad_config, bad_project}},
+        Ep("proj-1", ~"global", ~"claude-x", "rawPredict")
+    ).
+
+rejects_bad_token(_Config) ->
+    [
+        ?assertEqual(
+            {error, {bad_config, bad_access_token}},
+            gakudan_llm_vertex:complete(req(), opts(#{token_fun => fun() -> T end})),
+            T
+        )
+     || T <- ["ya29.charlist", ~"", undefined, {ok, ~"ya29.x"}]
+    ],
+    ?assertEqual(
+        {error, {bad_config, bad_access_token}},
+        gakudan_llm_vertex:complete(req(), maps:remove(token_fun, opts(#{access_token => ""})))
+    ),
+    ?assertEqual(
+        {error, {bad_config, bad_access_token}},
+        gakudan_llm_vertex:stream_call(req(), opts(#{token_fun => fun() -> "ya29.x" end}), self())
+    ).
+
+bad_token_not_logged(_Config) ->
+    Secret = "ya29.do-not-log-this-token",
+    ok = logger:add_handler(?MODULE, ?MODULE, #{level => all, config => #{pid => self()}}),
+    try
+        Result = gakudan_llm_vertex:complete(req(), opts(#{token_fun => fun() -> Secret end})),
+        ?assertEqual({error, {bad_config, bad_access_token}}, Result),
+        ?assertEqual(nomatch, string:find(io_lib:format("~0p", [Result]), Secret))
+    after
+        ok = logger:remove_handler(?MODULE)
+    end,
+    Logged = drain_logs([]),
+    [
+        ?assertEqual(nomatch, string:find(io_lib:format("~0p", [E]), Secret))
+     || E <- Logged
+    ].
+
+log(Event, #{config := #{pid := Pid}}) ->
+    Pid ! {logged, Event}.
+
+drain_logs(Acc) ->
+    receive
+        {logged, E} -> drain_logs([E | Acc])
+    after 100 -> Acc
+    end.
