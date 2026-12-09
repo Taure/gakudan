@@ -50,7 +50,7 @@ do_complete(ApiKey, Req, Opts) ->
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, RespBody}};
+            {error, gakudan_llm_anthropic:http_error(Code, RespBody)};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -174,9 +174,18 @@ translate_tools(Tools) ->
 translate_tool(#{name := N, description := D, input_schema := S}) ->
     #{name => N, description => D, parameters => S}.
 
--doc "Decode a Gemini JSON response into a gakudan/Anthropic-shaped response.".
+-doc """
+Decode a Gemini JSON response into a gakudan/Anthropic-shaped response. A
+body that is valid JSON but not an object is
+`{error, {unexpected_response, Type}}`, `Type` being its JSON type.
+""".
 parse_response(Body) ->
-    Decoded = json:decode(Body),
+    case json:decode(Body) of
+        #{} = Decoded -> parse_object(Decoded);
+        Other -> {error, {unexpected_response, gakudan_llm_anthropic:json_type(Other)}}
+    end.
+
+parse_object(Decoded) ->
     Candidates = maps:get(~"candidates", Decoded, []),
     {Content, StopReason} =
         case Candidates of
@@ -347,8 +356,9 @@ stream_loop(ReqId, Subscriber, Ref, Pending, Acc, Timeout) ->
             Subscriber ! {gakudan_llm_stream, Ref, {exception, Reason}},
             {error, Reason};
         {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} when Code >= 400 ->
-            Subscriber ! {gakudan_llm_stream, Ref, {exception, {http_error, Code, Body}}},
-            {error, {http_error, Code, Body}};
+            Error = gakudan_llm_anthropic:http_error(Code, Body),
+            Subscriber ! {gakudan_llm_stream, Ref, {exception, Error}},
+            {error, Error};
         gakudan_llm_cancel ->
             _ = httpc:cancel_request(ReqId),
             Subscriber ! {gakudan_llm_stream, Ref, {cancelled, #{}}},

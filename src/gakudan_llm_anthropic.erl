@@ -68,7 +68,7 @@ Set `family => claude5 | legacy` in `Opts` when the model id does not say
 -export([forced_tool_choice/2, sampling/2]).
 -export([parse_response/1, system_with_cache/1, tools_with_cache/1]).
 -export([structured_output_tool_name/0]).
--export([api_url/1, http_error/2]).
+-export([api_url/1, http_error/2, json_type/1]).
 -export([parse_sse/2, apply_anthropic_event/2]).
 -export([fresh_stream_acc/0, feed_stream_chunk/4, finalise/1]).
 -export_type([sse_acc/0, stream_acc/0, family/0]).
@@ -361,9 +361,28 @@ normalise_message(#{role := R, content := C}) when is_binary(C) ->
 normalise_message(#{role := R, content := C}) when is_list(C) ->
     #{role => R, content => C}.
 
--doc "Decode an Anthropic JSON response into a gakudan response.".
+-doc """
+Decode an Anthropic JSON response into a gakudan response. A body that is
+valid JSON but not an object is `{error, {unexpected_response, Type}}`,
+`Type` being its JSON type (`array`, `string`, `number`, `boolean` or `null`).
+""".
 parse_response(Body) ->
-    #{} = Decoded = json:decode(Body),
+    case json:decode(Body) of
+        #{} = Decoded -> parse_object(Decoded);
+        Other -> {error, {unexpected_response, json_type(Other)}}
+    end.
+
+-doc "The JSON type of a decoded value, for errors that must not carry it.".
+-spec json_type(term()) -> array | string | number | boolean | null | object | other.
+json_type(V) when is_map(V) -> object;
+json_type(V) when is_list(V) -> array;
+json_type(V) when is_binary(V) -> string;
+json_type(V) when is_number(V) -> number;
+json_type(V) when is_boolean(V) -> boolean;
+json_type(null) -> null;
+json_type(_) -> other.
+
+parse_object(Decoded) ->
     Content = maps:get(~"content", Decoded, []),
     Stop = maps:get(~"stop_reason", Decoded, ~"end_turn"),
     Blocks = [parse_block(B) || B <- Content],

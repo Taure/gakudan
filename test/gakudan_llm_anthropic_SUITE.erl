@@ -3,7 +3,7 @@
 -include_lib("stdlib/include/assert.hrl").
 
 -export([all/0]).
--export([http_error_body_is_bounded/1, usage_keeps_only_integers/1]).
+-export([http_error_body_is_bounded/1, usage_keeps_only_integers/1, non_object_response/1]).
 -export([log/2]).
 -export([
     empty_system_passes_through/1,
@@ -51,6 +51,7 @@
 all() ->
     [
         http_error_body_is_bounded,
+        non_object_response,
         usage_keeps_only_integers,
         empty_system_passes_through,
         non_empty_system_gets_cache_control,
@@ -968,6 +969,32 @@ http_error_body_is_bounded(_Config) ->
         mcp_stub_server:stop(Server)
     end,
     ?assertEqual({http_error, 502, ~"short"}, gakudan_llm_anthropic:http_error(502, ~"short")).
+
+non_object_response(_Config) ->
+    Cases = [
+        {~"[1,2]", array},
+        {~"\"secret body\"", string},
+        {~"42", number},
+        {~"true", boolean},
+        {~"null", null}
+    ],
+    [
+        ?assertEqual(
+            {error, {unexpected_response, Type}}, gakudan_llm_anthropic:parse_response(Body)
+        )
+     || {Body, Type} <- Cases
+    ],
+    {ok, _} = application:ensure_all_started([inets, ssl]),
+    {ok, Server} = mcp_stub_server:start(fun(_) -> {200, ~"[\"echoed\"]"} end),
+    Url = iolist_to_binary(io_lib:format("http://127.0.0.1:~p", [mcp_stub_server:port(Server)])),
+    try
+        ?assertEqual(
+            {error, {unexpected_response, array}},
+            gakudan_llm_anthropic:complete(claude5_req(), #{api_key => ~"k", base_url => Url})
+        )
+    after
+        mcp_stub_server:stop(Server)
+    end.
 
 usage_keeps_only_integers(_Config) ->
     Body = iolist_to_binary(
