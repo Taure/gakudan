@@ -8,8 +8,10 @@ When an agent requests `response_format` (see
 model into a structured object in one of two shapes:
 
 - A forced `tool_use` block named `structured_output` whose `input` is the
-  object (the Anthropic / Vertex path).
-- A `text` block whose body is a JSON document (the Gemini path).
+  object (the Anthropic / Vertex path before Claude 5).
+- A `text` block whose body is a JSON document (Gemini, and Claude 5 models
+  through `output_config.format`, see
+  [ADR 0028](docs/adr/0028-claude-5-models.md)).
 
 This module recovers the object from either shape and runs an optional
 `gakudan_validator` over it. See

@@ -7,6 +7,8 @@ Anthropic Messages API, so this module reuses that module's body builder,
 response parser, and streaming pipeline. It supplies only the Vertex
 endpoint, the Google bearer auth, and the request-body delta (drop
 `model`, add `anthropic_version`). See [ADR 0011](docs/adr/0011-cloud-provider-backends.md).
+Claude 5 models get the same request shape as on the Anthropic API
+([ADR 0028](docs/adr/0028-claude-5-models.md)).
 
 Config:
 
@@ -31,7 +33,6 @@ bundle a Google ADC/OAuth implementation.
 -export([vertex_body/2, endpoint/4]).
 
 -define(ANTHROPIC_VERSION, ~"vertex-2023-10-16").
--define(DEFAULT_TIMEOUT, 60_000).
 
 complete(Req, Opts) ->
     case config(Opts) of
@@ -40,16 +41,22 @@ complete(Req, Opts) ->
     end.
 
 do_complete(#{model := Model} = Req, Opts, Project, Location, Token) ->
+    case body(Req, Opts) of
+        {ok, Body} ->
+            post(Body, Model, Opts, endpoint(Project, Location, Model, "rawPredict"), Token);
+        {error, _} = Err ->
+            Err
+    end.
+
+post(Body, Model, Opts, Url, Token) ->
     ok = ensure_inets(),
-    Url = endpoint(Project, Location, Model, "rawPredict"),
-    Body = vertex_body(Req, Opts),
     Request = {Url, auth_headers(Token), "application/json", iolist_to_binary(json:encode(Body))},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
+    Timeout = gakudan_llm_anthropic:request_timeout(Model, Opts),
     case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             gakudan_llm_anthropic:parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, RespBody}};
+            {error, gakudan_llm_anthropic:http_error(Code, RespBody)};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -66,12 +73,19 @@ stream_call(Req, Opts, Subscriber) ->
     end.
 
 do_stream(#{model := Model} = Req, Opts, Project, Location, Token, Subscriber) ->
+    case body(Req, Opts) of
+        {ok, Body} ->
+            Url = endpoint(Project, Location, Model, "streamRawPredict"),
+            stream_post(Body#{stream => true}, Model, Opts, Url, Token, Subscriber);
+        {error, _} = Err ->
+            Err
+    end.
+
+stream_post(Body, Model, Opts, Url, Token, Subscriber) ->
     ok = ensure_inets(),
-    Url = endpoint(Project, Location, Model, "streamRawPredict"),
-    Body = (vertex_body(Req, Opts))#{stream => true},
     Headers = [{"accept", "text/event-stream"} | auth_headers(Token)],
     Request = {Url, Headers, "application/json", iolist_to_binary(json:encode(Body))},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
+    Timeout = gakudan_llm_anthropic:request_timeout(Model, Opts),
     Ref = maps:get(stream_request_id, Opts),
     Subscriber ! {gakudan_llm_stream, Ref, {start, #{model => Model}}},
     case
@@ -108,8 +122,9 @@ stream_loop(ReqId, Sub, Ref, Pending, Acc, Timeout) ->
             Sub ! {gakudan_llm_stream, Ref, {exception, Reason}},
             {error, Reason};
         {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} when Code >= 400 ->
-            Sub ! {gakudan_llm_stream, Ref, {exception, {http_error, Code, Body}}},
-            {error, {http_error, Code, Body}};
+            Error = gakudan_llm_anthropic:http_error(Code, Body),
+            Sub ! {gakudan_llm_stream, Ref, {exception, Error}},
+            {error, Error};
         gakudan_llm_cancel ->
             _ = httpc:cancel_request(ReqId),
             Sub ! {gakudan_llm_stream, Ref, {cancelled, #{}}},
@@ -126,7 +141,15 @@ The Anthropic request body adapted for Vertex: the `model` key is dropped
 """.
 -spec vertex_body(gakudan_llm:request(), map()) -> map().
 vertex_body(Req, Opts) ->
-    Body = gakudan_llm_anthropic:build_body(Req, Opts),
+    adapt(gakudan_llm_anthropic:build_body(Req, Opts)).
+
+body(Req, Opts) ->
+    case gakudan_llm_anthropic:request_body(Req, Opts) of
+        {ok, Body} -> {ok, adapt(Body)};
+        {error, _} = Err -> Err
+    end.
+
+adapt(Body) ->
     (maps:remove(model, Body))#{anthropic_version => ?ANTHROPIC_VERSION}.
 
 -doc "Build the Vertex `publishers/anthropic` prediction URL for `Action`.".

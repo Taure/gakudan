@@ -3,6 +3,8 @@
 -include_lib("stdlib/include/assert.hrl").
 
 -export([all/0]).
+-export([http_error_body_is_bounded/1, usage_keeps_only_integers/1, non_object_response/1]).
+-export([log/2]).
 -export([
     empty_system_passes_through/1,
     non_empty_system_gets_cache_control/1,
@@ -30,11 +32,27 @@
     apply_event_records_stop_reason_and_usage/1,
     e2e_text_only_stream/1,
     e2e_stream_split_across_chunks/1,
-    e2e_tool_use_stream/1
+    e2e_tool_use_stream/1,
+    family_follows_model_id/1,
+    claude5_body_uses_output_config/1,
+    claude5_body_drops_temperature/1,
+    claude5_refuses_forced_tool_choice/1,
+    thinking_blocks_parse_and_replay/1,
+    stream_accumulates_thinking/1,
+    stream_keeps_unknown_blocks/1,
+    forced_tool_choice_per_model/1,
+    sampling_per_model/1,
+    temperature_warning_once/1,
+    unknown_block_warning_once/1,
+    timeout_per_family/1,
+    refusal_stop_details_parsed/1
 ]).
 
 all() ->
     [
+        http_error_body_is_bounded,
+        non_object_response,
+        usage_keeps_only_integers,
         empty_system_passes_through,
         non_empty_system_gets_cache_control,
         empty_tools_pass_through,
@@ -61,7 +79,20 @@ all() ->
         apply_event_records_stop_reason_and_usage,
         e2e_text_only_stream,
         e2e_stream_split_across_chunks,
-        e2e_tool_use_stream
+        e2e_tool_use_stream,
+        family_follows_model_id,
+        claude5_body_uses_output_config,
+        claude5_body_drops_temperature,
+        claude5_refuses_forced_tool_choice,
+        thinking_blocks_parse_and_replay,
+        stream_accumulates_thinking,
+        stream_keeps_unknown_blocks,
+        forced_tool_choice_per_model,
+        sampling_per_model,
+        temperature_warning_once,
+        unknown_block_warning_once,
+        timeout_per_family,
+        refusal_stop_details_parsed
     ].
 
 empty_system_passes_through(_Config) ->
@@ -585,3 +616,403 @@ encode_sse(Events) ->
          || {Name, Json} <- Events
         ]
     ).
+
+family_follows_model_id(_Config) ->
+    Claude5 = [
+        ~"claude-sonnet-5-5",
+        ~"claude-opus-5",
+        ~"claude-fable-5-2",
+        ~"claude-haiku-5-5",
+        ~"us.anthropic.claude-opus-5-5",
+        ~"claude-sonnet-5-5@20261101"
+    ],
+    Legacy = [
+        ~"claude-sonnet-4-6",
+        ~"claude-opus-4-8",
+        ~"claude-sonnet-4-5@20250929",
+        ~"claude-3-5-sonnet-20241022",
+        ~"claude-haiku-4-5-20251001",
+        ~"stub",
+        ~"gpt-5"
+    ],
+    [?assertEqual(claude5, gakudan_llm_anthropic:family(M, #{}), M) || M <- Claude5],
+    [?assertEqual(legacy, gakudan_llm_anthropic:family(M, #{}), M) || M <- Legacy],
+    ?assertEqual(claude5, gakudan_llm_anthropic:family(~"house-model", #{family => claude5})),
+    ?assertEqual(legacy, gakudan_llm_anthropic:family(~"claude-sonnet-5-5", #{family => legacy})).
+
+claude5_body_uses_output_config(_Config) ->
+    Schema = #{type => ~"object", properties => #{n => #{type => ~"integer"}}},
+    Tool = #{name => ~"echo", description => ~"Echo.", input_schema => #{}},
+    Req = (claude5_req())#{tools => [Tool], response_format => Schema},
+    {ok, Body} = gakudan_llm_anthropic:request_body(Req, #{}),
+    ?assertEqual(
+        #{format => #{type => ~"json_schema", schema => Schema}}, maps:get(output_config, Body)
+    ),
+    ?assertEqual([~"echo"], [maps:get(name, T) || T <- maps:get(tools, Body)]),
+    ?assertNot(maps:is_key(tool_choice, Body)),
+    Legacy = gakudan_llm_anthropic:build_body(Req#{model => ~"claude-sonnet-4-6"}, #{}),
+    ?assertNot(maps:is_key(output_config, Legacy)),
+    ?assertMatch(#{type := ~"tool"}, maps:get(tool_choice, Legacy)).
+
+claude5_body_drops_temperature(_Config) ->
+    Req = (claude5_req())#{temperature => 0.2, stop_sequences => [~"END"]},
+    {ok, Body} = gakudan_llm_anthropic:request_body(Req, #{}),
+    ?assertNot(maps:is_key(temperature, Body)),
+    ?assertEqual([~"END"], maps:get(stop_sequences, Body)),
+    ?assertEqual(16000, maps:get(max_tokens, Body)),
+    ?assertEqual(
+        2048, maps:get(max_tokens, gakudan_llm_anthropic:build_body(Req, #{max_tokens => 2048}))
+    ),
+    Legacy = gakudan_llm_anthropic:build_body(Req#{model => ~"claude-sonnet-4-6"}, #{}),
+    ?assertEqual(0.2, maps:get(temperature, Legacy)),
+    ?assertEqual(4096, maps:get(max_tokens, Legacy)).
+
+claude5_refuses_forced_tool_choice(_Config) ->
+    Req = claude5_req(),
+    [
+        ?assertEqual(
+            {error, {unsupported, {tool_choice, C}}},
+            gakudan_llm_anthropic:request_body(Req#{tool_choice => C}, #{})
+        )
+     || C <- [any, {tool, ~"echo"}]
+    ],
+    [
+        ?assertMatch(
+            {ok, #{tool_choice := #{type := _}}},
+            gakudan_llm_anthropic:request_body(Req#{tool_choice => C}, #{})
+        )
+     || C <- [auto, none]
+    ],
+    ?assertMatch(
+        {ok, #{tool_choice := #{type := ~"any"}}},
+        gakudan_llm_anthropic:request_body(
+            Req#{tool_choice => any, model => ~"claude-opus-4-8"}, #{}
+        )
+    ),
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, any}}},
+        gakudan_llm_anthropic:complete(Req#{tool_choice => any}, #{
+            api_key => ~"k", base_url => ~"http://127.0.0.1:1"
+        })
+    ).
+
+thinking_blocks_parse_and_replay(_Config) ->
+    Wire = [
+        #{~"type" => ~"thinking", ~"thinking" => ~"", ~"signature" => ~"sig=="},
+        #{~"type" => ~"redacted_thinking", ~"data" => ~"opaque"},
+        #{~"type" => ~"text", ~"text" => ~"hi"}
+    ],
+    Raw = iolist_to_binary(
+        json:encode(#{~"content" => Wire, ~"stop_reason" => ~"end_turn"})
+    ),
+    {ok, #{content := Content}} = gakudan_llm_anthropic:parse_response(Raw),
+    ?assertEqual(
+        [
+            #{type => thinking, thinking => ~"", signature => ~"sig=="},
+            #{type => redacted_thinking, data => ~"opaque"},
+            #{type => text, text => ~"hi"}
+        ],
+        Content
+    ),
+    Req = (claude5_req())#{
+        messages => [
+            #{role => user, content => ~"q"},
+            #{role => assistant, content => Content},
+            #{role => user, content => ~"again"}
+        ]
+    },
+    {ok, Body} = gakudan_llm_anthropic:request_body(Req, #{}),
+    #{~"messages" := [_, #{~"content" := Replayed}, _]} =
+        json:decode(iolist_to_binary(json:encode(Body))),
+    ?assertEqual(Wire, Replayed).
+
+stream_accumulates_thinking(_Config) ->
+    Events = [
+        #{
+            ~"type" => ~"content_block_start",
+            ~"index" => 0,
+            ~"content_block" => #{~"type" => ~"thinking", ~"thinking" => ~""}
+        },
+        delta(0, #{~"type" => ~"thinking_delta", ~"thinking" => ~"Let me "}),
+        delta(0, #{~"type" => ~"thinking_delta", ~"thinking" => ~"think."}),
+        delta(0, #{~"type" => ~"signature_delta", ~"signature" => ~"EqQB"}),
+        #{~"type" => ~"content_block_stop", ~"index" => 0},
+        #{
+            ~"type" => ~"content_block_start",
+            ~"index" => 1,
+            ~"content_block" => #{~"type" => ~"redacted_thinking", ~"data" => ~"opaque"}
+        },
+        #{
+            ~"type" => ~"content_block_start",
+            ~"index" => 2,
+            ~"content_block" => #{~"type" => ~"text", ~"text" => ~""}
+        },
+        delta(2, #{~"type" => ~"text_delta", ~"text" => ~"Done."})
+    ],
+    Acc = apply_all(Events),
+    #{content := Content} = gakudan_llm_anthropic:finalise(Acc),
+    ?assertEqual(
+        [
+            #{type => thinking, thinking => ~"Let me think.", signature => ~"EqQB"},
+            #{type => redacted_thinking, data => ~"opaque"},
+            #{type => text, text => ~"Done."}
+        ],
+        Content
+    ).
+
+stream_keeps_unknown_blocks(_Config) ->
+    Block = #{~"type" => ~"fallback", ~"model" => ~"claude-opus-5-5"},
+    Events = [
+        #{~"type" => ~"content_block_start", ~"index" => 0, ~"content_block" => Block},
+        delta(0, #{~"type" => ~"text_delta", ~"text" => ~"ignored"})
+    ],
+    #{content := Content} = gakudan_llm_anthropic:finalise(apply_all(Events)),
+    ?assertEqual([Block], Content).
+
+forced_tool_choice_per_model(_Config) ->
+    Refused = [
+        ~"claude-opus-5-5",
+        ~"claude-sonnet-5-5",
+        ~"claude-fable-5-1",
+        ~"claude-fable-5-2",
+        ~"claude-mythos-5-1",
+        ~"claude-mythos-5-2",
+        ~"us.anthropic.claude-opus-5-5",
+        ~"claude-sonnet-5-5@20261101"
+    ],
+    Accepted = [
+        ~"claude-haiku-5-5",
+        ~"claude-opus-5",
+        ~"claude-sonnet-5",
+        ~"claude-fable-5",
+        ~"claude-opus-4-8",
+        ~"claude-opus-4-7",
+        ~"claude-sonnet-4-6",
+        ~"claude-3-5-sonnet-20241022",
+        ~"stub"
+    ],
+    Req = (claude5_req())#{tool_choice => any},
+    [
+        ?assertEqual(
+            {error, {unsupported, {tool_choice, any}}},
+            gakudan_llm_anthropic:request_body(Req#{model => M}, #{}),
+            M
+        )
+     || M <- Refused
+    ],
+    [
+        ?assertMatch(
+            {ok, #{tool_choice := #{type := ~"any"}}},
+            gakudan_llm_anthropic:request_body(Req#{model => M}, #{}),
+            M
+        )
+     || M <- Accepted
+    ],
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, any}}},
+        gakudan_llm_anthropic:request_body(Req#{model => ~"house"}, #{family => claude5})
+    ).
+
+sampling_per_model(_Config) ->
+    Dropped = [
+        ~"claude-haiku-5-5",
+        ~"claude-sonnet-5-5",
+        ~"claude-sonnet-5",
+        ~"claude-opus-5-5",
+        ~"claude-opus-5",
+        ~"claude-fable-5-2",
+        ~"claude-mythos-5-1",
+        ~"claude-opus-4-8",
+        ~"claude-opus-4-7"
+    ],
+    Kept = [
+        ~"claude-opus-4-6",
+        ~"claude-sonnet-4-6",
+        ~"claude-haiku-4-5",
+        ~"claude-3-5-sonnet-20241022",
+        ~"stub"
+    ],
+    Req = (claude5_req())#{temperature => 0.3},
+    Temperature = fun(M) ->
+        {ok, Body} = gakudan_llm_anthropic:request_body(Req#{model => M}, #{}),
+        maps:get(temperature, Body, dropped)
+    end,
+    [?assertEqual(dropped, Temperature(M), M) || M <- Dropped],
+    [?assertEqual(0.3, Temperature(M), M) || M <- Kept],
+    {ok, Legacy48} = gakudan_llm_anthropic:request_body(Req#{model => ~"claude-opus-4-8"}, #{}),
+    ?assertEqual(4096, maps:get(max_tokens, Legacy48)).
+
+temperature_warning_once(_Config) ->
+    Req = (claude5_req())#{temperature => 0.3},
+    Logs = in_fresh_process(fun() ->
+        [{ok, _} = gakudan_llm_anthropic:request_body(Req, #{}) || _ <- [1, 2, 3]]
+    end),
+    ?assertEqual(1, count_events(gakudan_llm_temperature_dropped, Logs)).
+
+unknown_block_warning_once(_Config) ->
+    Raw = iolist_to_binary(
+        json:encode(#{
+            ~"content" => [
+                #{~"type" => ~"novel"}, #{~"type" => ~"novel"}, #{~"type" => ~"other"}
+            ],
+            ~"stop_reason" => ~"end_turn"
+        })
+    ),
+    Logs = in_fresh_process(fun() ->
+        [{ok, _} = gakudan_llm_anthropic:parse_response(Raw) || _ <- [1, 2]]
+    end),
+    ?assertEqual(2, count_events(gakudan_llm_unknown_block, Logs)).
+
+timeout_per_family(_Config) ->
+    ?assertEqual(600000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-5-5", #{})),
+    ?assertEqual(60000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-4-6", #{})),
+    ?assertEqual(
+        5000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-5-5", #{timeout => 5000})
+    ).
+
+refusal_stop_details_parsed(_Config) ->
+    Raw = iolist_to_binary(
+        json:encode(#{
+            ~"content" => [],
+            ~"stop_reason" => ~"refusal",
+            ~"stop_details" => #{
+                ~"type" => ~"refusal", ~"category" => ~"cyber", ~"explanation" => null
+            }
+        })
+    ),
+    ?assertEqual(
+        {ok, #{
+            stop_reason => refusal,
+            content => [],
+            stop_details => #{category => ~"cyber", explanation => null}
+        }},
+        gakudan_llm_anthropic:parse_response(Raw)
+    ),
+    Events = [
+        #{
+            ~"type" => ~"message_delta",
+            ~"delta" => #{
+                ~"stop_reason" => ~"refusal", ~"stop_details" => #{~"category" => ~"bio"}
+            }
+        }
+    ],
+    ?assertMatch(
+        #{stop_reason := refusal, stop_details := #{category := ~"bio"}},
+        gakudan_llm_anthropic:finalise(apply_all(Events))
+    ).
+
+log(Event, #{config := #{pid := Pid}}) ->
+    Pid ! {captured_log, Event}.
+
+in_fresh_process(Fun) ->
+    Self = self(),
+    Id = list_to_atom("capture_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    ok = logger:add_handler(Id, ?MODULE, #{level => all, config => #{pid => Self}}),
+    try
+        {Pid, Mon} = spawn_monitor(Fun),
+        receive
+            {'DOWN', Mon, process, Pid, normal} -> ok
+        after 5000 -> ct:fail(worker_stuck)
+        end,
+        drain([])
+    after
+        logger:remove_handler(Id)
+    end.
+
+drain(Acc) ->
+    receive
+        {captured_log, Event} -> drain([Event | Acc])
+    after 100 -> lists:reverse(Acc)
+    end.
+
+count_events(Name, Logs) ->
+    length([E || #{msg := {report, #{event := N}}} = E <- Logs, N =:= Name]).
+
+claude5_req() ->
+    #{
+        model => ~"claude-sonnet-5-5",
+        system => ~"",
+        tools => [],
+        messages => [#{role => user, content => ~"hi"}]
+    }.
+
+delta(Idx, Delta) ->
+    #{~"type" => ~"content_block_delta", ~"index" => Idx, ~"delta" => Delta}.
+
+apply_all(Events) ->
+    apply_all(Events, gakudan_llm_anthropic:fresh_stream_acc()).
+
+apply_all([], Acc) -> Acc;
+apply_all([E | Rest], Acc) -> apply_all(Rest, gakudan_llm_anthropic:apply_anthropic_event(E, Acc)).
+
+http_error_body_is_bounded(_Config) ->
+    {ok, _} = application:ensure_all_started([inets, ssl]),
+    Big = binary:copy(~"e", 3_000_000),
+    {ok, Server} = mcp_stub_server:start(fun(_) -> {500, Big} end),
+    Url = iolist_to_binary(io_lib:format("http://127.0.0.1:~p", [mcp_stub_server:port(Server)])),
+    Req = #{
+        model => ~"claude-sonnet-4-6",
+        system => ~"sys",
+        tools => [],
+        messages => [#{role => user, content => ~"hi"}]
+    },
+    Opts = #{api_key => ~"k", base_url => Url},
+    try
+        {error, {http_error, 500, Body}} = gakudan_llm_anthropic:complete(Req, Opts),
+        ?assertEqual(binary:copy(~"e", 1024), Body),
+        StreamOpts = Opts#{stream_request_id => make_ref()},
+        {error, {http_error, 500, SBody}} = gakudan_llm_anthropic:stream_call(
+            Req, StreamOpts, self()
+        ),
+        ?assertEqual(1024, byte_size(SBody))
+    after
+        mcp_stub_server:stop(Server)
+    end,
+    ?assertEqual({http_error, 502, ~"short"}, gakudan_llm_anthropic:http_error(502, ~"short")).
+
+non_object_response(_Config) ->
+    Cases = [
+        {~"[1,2]", array},
+        {~"\"secret body\"", string},
+        {~"42", number},
+        {~"true", boolean},
+        {~"null", null}
+    ],
+    [
+        ?assertEqual(
+            {error, {unexpected_response, Type}}, gakudan_llm_anthropic:parse_response(Body)
+        )
+     || {Body, Type} <- Cases
+    ],
+    {ok, _} = application:ensure_all_started([inets, ssl]),
+    {ok, Server} = mcp_stub_server:start(fun(_) -> {200, ~"[\"echoed\"]"} end),
+    Url = iolist_to_binary(io_lib:format("http://127.0.0.1:~p", [mcp_stub_server:port(Server)])),
+    try
+        ?assertEqual(
+            {error, {unexpected_response, array}},
+            gakudan_llm_anthropic:complete(claude5_req(), #{api_key => ~"k", base_url => Url})
+        )
+    after
+        mcp_stub_server:stop(Server)
+    end.
+
+usage_keeps_only_integers(_Config) ->
+    Body = iolist_to_binary(
+        json:encode(#{
+            ~"stop_reason" => ~"end_turn",
+            ~"content" => [],
+            ~"usage" => #{
+                ~"input_tokens" => ~"lots",
+                ~"output_tokens" => 7,
+                ~"cache_creation_input_tokens" => [1, 2, 3],
+                ~"cache_read_input_tokens" => 4,
+                ~"extra" => #{~"nested" => 1}
+            }
+        })
+    ),
+    {ok, #{usage := Usage}} = gakudan_llm_anthropic:parse_response(Body),
+    ?assertEqual(#{input_tokens => 0, output_tokens => 7, cache_read_input_tokens => 4}, Usage),
+    {ok, #{usage := Odd}} = gakudan_llm_anthropic:parse_response(
+        ~"{\"content\":[],\"usage\":[1,2]}"
+    ),
+    ?assertEqual(#{input_tokens => 0, output_tokens => 0}, Odd).

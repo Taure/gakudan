@@ -28,7 +28,10 @@
     finalise_defaults_stop_reason_when_tool_present/1,
     e2e_text_only_stream/1,
     e2e_stream_split_across_chunks/1,
-    e2e_tool_use_stream/1
+    e2e_tool_use_stream/1,
+    thinking_blocks_are_skipped/1,
+    non_object_response/1,
+    http_error_body_is_bounded/1
 ]).
 
 all() ->
@@ -57,7 +60,10 @@ all() ->
         finalise_defaults_stop_reason_when_tool_present,
         e2e_text_only_stream,
         e2e_stream_split_across_chunks,
-        e2e_tool_use_stream
+        e2e_tool_use_stream,
+        thinking_blocks_are_skipped,
+        non_object_response,
+        http_error_body_is_bounded
     ].
 
 text_only_request_omits_tools_and_system(_Config) ->
@@ -622,3 +628,47 @@ encode_sse(Events) ->
          || E <- Events
         ]
     ).
+
+thinking_blocks_are_skipped(_Config) ->
+    [Translated] = gakudan_llm_gemini:translate_messages([
+        #{
+            role => assistant,
+            content => [
+                #{type => thinking, thinking => ~"", signature => ~"sig"},
+                #{type => redacted_thinking, data => ~"opaque"},
+                #{type => text, text => ~"answer"}
+            ]
+        }
+    ]),
+    ?assertEqual([#{text => ~"answer"}], maps:get(parts, Translated)).
+
+non_object_response(_Config) ->
+    ?assertEqual(
+        {error, {unexpected_response, array}}, gakudan_llm_gemini:parse_response(~"[1]")
+    ),
+    ?assertEqual(
+        {error, {unexpected_response, string}}, gakudan_llm_gemini:parse_response(~"\"x\"")
+    ),
+    ?assertEqual({error, {unexpected_response, null}}, gakudan_llm_gemini:parse_response(~"null")).
+
+http_error_body_is_bounded(_Config) ->
+    {ok, _} = application:ensure_all_started([inets, ssl]),
+    Big = binary:copy(~"e", 3_000_000),
+    {ok, Server} = mcp_stub_server:start(fun(_) -> {500, Big} end),
+    Url = iolist_to_binary(io_lib:format("http://127.0.0.1:~p", [mcp_stub_server:port(Server)])),
+    Req = #{
+        model => ~"gemini-2.5-flash",
+        system => ~"",
+        tools => [],
+        messages => [#{role => user, content => ~"hi"}]
+    },
+    Opts = #{api_key => ~"k", base_url => Url},
+    try
+        {error, {http_error, 500, Body}} = gakudan_llm_gemini:complete(Req, Opts),
+        ?assertEqual(binary:copy(~"e", 1024), Body),
+        StreamOpts = Opts#{stream_request_id => make_ref()},
+        {error, {http_error, 500, SBody}} = gakudan_llm_gemini:stream_call(Req, StreamOpts, self()),
+        ?assertEqual(1024, byte_size(SBody))
+    after
+        mcp_stub_server:stop(Server)
+    end.

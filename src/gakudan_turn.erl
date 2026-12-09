@@ -132,25 +132,33 @@ loop(Ctx, Msgs, N, Usage) ->
             Req = maps:merge(Base, maps:remove(validator, RequestOptions)),
             StructuredSchema = maps:get(response_format, RequestOptions, undefined),
             case complete_with_idempotency(Ctx, N, Req) of
-                {ok, #{content := Content} = Resp} when StructuredSchema =/= undefined ->
-                    Usage1 = add_usage(Usage, Resp),
-                    handle_structured(Ctx, Content, Usage1);
-                {ok, #{stop_reason := tool_use, content := Content} = Resp} ->
-                    Usage1 = add_usage(Usage, Resp),
-                    ToolUses = [B || #{type := tool_use} = B <- Content],
-                    ToolResults = run_tools(Ctx, N, ResolvedTools, ToolUses),
-                    AssistantTurn = #{role => assistant, content => Content},
-                    UserTurn = #{role => user, content => ToolResults},
-                    loop(Ctx, Msgs ++ [AssistantTurn, UserTurn], N + 1, Usage1);
+                {ok, #{stop_reason := refusal} = Resp} ->
+                    error({llm_error, {refusal, maps:get(stop_details, Resp, undefined)}});
+                {ok, #{stop_reason := max_tokens} = Resp} ->
+                    error({llm_error, {max_tokens, maps:get(usage, Resp, undefined)}});
                 {ok, #{content := Content} = Resp} ->
                     Usage1 = add_usage(Usage, Resp),
-                    case guard(Ctx, output, collect_text(Content)) of
-                        {block, Block} ->
-                            append_block(Ctx, output, Block),
-                            {ok, Usage1};
-                        {ok, Text} ->
-                            {ok, _} = gakudan_blackboard:append(BB, {agent, AgentId}, Text),
-                            {ok, Usage1}
+                    Stop = maps:get(stop_reason, Resp, end_turn),
+                    case {StructuredSchema, Stop, tool_calls(Content, StructuredSchema)} of
+                        {undefined, tool_use, ToolUses} ->
+                            ToolResults = run_tools(Ctx, N, ResolvedTools, ToolUses),
+                            loop(Ctx, Msgs ++ turns(Content, ToolResults), N + 1, Usage1);
+                        {_, tool_use, [_ | _] = ToolUses} ->
+                            ToolResults = run_tools(Ctx, N, ResolvedTools, ToolUses),
+                            loop(Ctx, Msgs ++ turns(Content, ToolResults), N + 1, Usage1);
+                        {undefined, _, _} ->
+                            case guard(Ctx, output, collect_text(Content)) of
+                                {block, Block} ->
+                                    append_block(Ctx, output, Block),
+                                    {ok, Usage1};
+                                {ok, Text} ->
+                                    {ok, _} = gakudan_blackboard:append(
+                                        BB, {agent, AgentId}, Text
+                                    ),
+                                    {ok, Usage1}
+                            end;
+                        _ ->
+                            handle_structured(Ctx, Content, Usage1)
                     end;
                 {error, cancelled} ->
                     {cancelled, Usage};
@@ -158,6 +166,19 @@ loop(Ctx, Msgs, N, Usage) ->
                     error({llm_error, Reason})
             end
     end.
+
+%% The assistant turn goes back verbatim, thinking blocks included: models
+%% that think reject a replayed turn whose thinking was dropped or edited.
+turns(Content, ToolResults) ->
+    [#{role => assistant, content => Content}, #{role => user, content => ToolResults}].
+
+%% With a response_format, a model that is not forced onto the synthetic
+%% structured_output tool (Claude 5, ADR 0028) may call real tools first.
+tool_calls(Content, undefined) ->
+    [B || #{type := tool_use} = B <- Content];
+tool_calls(Content, _Schema) ->
+    Structured = gakudan_llm_anthropic:structured_output_tool_name(),
+    [B || #{type := tool_use, name := Name} = B <- Content, Name =/= Structured].
 
 handle_structured(Ctx, Content, Usage) ->
     #{agent_id := AgentId, request_options := RequestOptions, bb := BB} = Ctx,

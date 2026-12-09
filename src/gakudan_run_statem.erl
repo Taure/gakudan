@@ -5,10 +5,16 @@
 
 -include_lib("kernel/include/logger.hrl").
 
+-define(MAX_FAILURE_BYTES, 4096).
+
 -export([start_link/2, start_link/3, send/2, status/1, stop/1, await/2, wait_ready/1]).
 -export([interrupt/2, resume/2, cancel/1]).
 -export([callback_mode/0, init/1, handle_event/4, terminate/3]).
 -export([format_status/1]).
+
+-ifdef(TEST).
+-export([failure_text/2]).
+-endif.
 
 -record(data, {
     run_id :: gakudan:run_id(),
@@ -496,9 +502,13 @@ demonitor_worker(#{mon_ref := MonRef}) ->
     ok.
 
 append_turn_failure(Data, Prefix, Reason) ->
-    Body = iolist_to_binary([Prefix, ": ", io_lib:format("~p", [Reason])]),
-    {ok, _} = gakudan_blackboard:append(Data#data.blackboard, system, Body),
+    {ok, _} = gakudan_blackboard:append(Data#data.blackboard, system, failure_text(Prefix, Reason)),
     ok.
+
+failure_text(Prefix, Reason) ->
+    Text = io_lib:format("~0p", [Reason], [{chars_limit, ?MAX_FAILURE_BYTES}]),
+    Full = iolist_to_binary([Prefix, ": ", Text]),
+    binary:part(Full, 0, min(byte_size(Full), ?MAX_FAILURE_BYTES)).
 
 should_continue(#data{turn = T, max_turns = M}) when T >= M -> false;
 should_continue(_) -> true.
