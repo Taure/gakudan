@@ -174,9 +174,18 @@ translate_tools(Tools) ->
 translate_tool(#{name := N, description := D, input_schema := S}) ->
     #{name => N, description => D, parameters => S}.
 
--doc "Decode a Gemini JSON response into a gakudan/Anthropic-shaped response.".
+-doc """
+Decode a Gemini JSON response into a gakudan/Anthropic-shaped response. A
+body that is valid JSON but not an object is
+`{error, {unexpected_response, Type}}`, `Type` being its JSON type.
+""".
 parse_response(Body) ->
-    Decoded = json:decode(Body),
+    case json:decode(Body) of
+        #{} = Decoded -> parse_object(Decoded);
+        Other -> {error, {unexpected_response, gakudan_llm_anthropic:json_type(Other)}}
+    end.
+
+parse_object(Decoded) ->
     Candidates = maps:get(~"candidates", Decoded, []),
     {Content, StopReason} =
         case Candidates of
