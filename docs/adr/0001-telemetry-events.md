@@ -100,6 +100,15 @@ anchor of each run's chain with; the audit key never appears in it.
 - Measurements: `#{seq := pos_integer()}`
 - Metadata: `#{run_id, row_hash := binary()}`
 
+#### `[gakudan, audit, chain_broken]`
+
+Emitted by `gakudan_audit_kura` when it refuses an append because the run's
+head row fails its MAC ([ADR 0025](0025-keyed-audit-chain.md)). The write
+returns `{error, chain_head_tampered}` to the sink's `on_error` policy.
+
+- Measurements: `#{}`
+- Metadata: `#{run_id, reason := chain_head_tampered}`
+
 ### Stability
 
 The event names, the keys present in measurements, and the keys present in
