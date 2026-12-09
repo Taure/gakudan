@@ -7,6 +7,11 @@ Started under `gakudan_sup` only when `gakudan_lease:enabled()`. On a timer it
 each locally, and (b) renews the leases on runs live on this node, signalling
 any it has lost so the run fences itself.
 
+Claims run in a linked worker process, one at a time, so a slow claim (large
+blobs, a busy database) never delays a renew: the renew timer is handled
+here while the claim works. The next claim is scheduled when the previous
+one ends.
+
 Coordination is entirely through the shared checkpointer store; nodes never
 talk to each other. See ADR 0023.
 """.
@@ -22,10 +27,11 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 init([]) ->
+    process_flag(trap_exit, true),
     OwnerId = gakudan_lease:owner_id(),
     self() ! claim,
     self() ! renew,
-    {ok, #{owner => OwnerId}}.
+    {ok, #{owner => OwnerId, claimer => undefined}}.
 
 handle_call(_Msg, _From, State) ->
     {reply, {error, unknown_call}, State}.
@@ -33,10 +39,18 @@ handle_call(_Msg, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info(claim, #{claimer := undefined} = State) ->
+    Claimer = spawn_link(fun() -> do_claim(State) end),
+    {noreply, State#{claimer := Claimer}};
 handle_info(claim, State) ->
-    do_claim(State),
-    _ = erlang:send_after(gakudan_lease:claim_interval_ms(), self(), claim),
     {noreply, State};
+handle_info({'EXIT', Claimer, Reason}, #{claimer := Claimer} = State) ->
+    case Reason of
+        normal -> ok;
+        _ -> ?LOG_WARNING(#{event => gakudan_lease_claim_crashed, reason => Reason})
+    end,
+    _ = erlang:send_after(gakudan_lease:claim_interval_ms(), self(), claim),
+    {noreply, State#{claimer := undefined}};
 handle_info(renew, State) ->
     do_renew(State),
     _ = erlang:send_after(gakudan_lease:renew_interval_ms(), self(), renew),

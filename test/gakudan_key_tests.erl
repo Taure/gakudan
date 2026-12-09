@@ -52,3 +52,11 @@ equal_test() ->
     ?assert(gakudan_key:equal(~"abc", ~"abc")),
     ?assertNot(gakudan_key:equal(~"abc", ~"abd")),
     ?assertNot(gakudan_key:equal(~"abc", ~"abcd")).
+
+key_id_test() ->
+    Id = gakudan_key:key_id(key()),
+    ?assertEqual(16, byte_size(Id)),
+    ?assertEqual(Id, gakudan_key:key_id(key())),
+    ?assertNotEqual(Id, gakudan_key:key_id(binary:copy(~"j", 32))),
+    <<Expected:8/binary, _/binary>> = crypto:mac(hmac, sha256, key(), ~"gakudan/key-id"),
+    ?assertEqual(binary:encode_hex(Expected, lowercase), Id).

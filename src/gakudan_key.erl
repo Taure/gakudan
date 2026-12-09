@@ -13,7 +13,7 @@ refused for that reason. Keys must be at least 32 bytes; generate one with
 computed for one purpose never verifies for another.
 """.
 
--export([resolve/1, mac/3, equal/2]).
+-export([resolve/1, mac/3, equal/2, key_id/1]).
 
 -export_type([ref/0]).
 
@@ -67,6 +67,16 @@ mac(Key, Domain, Parts) ->
     binary:encode_hex(crypto:mac(hmac, sha256, Key, Input), lowercase).
 
 prefixed(B) when is_binary(B) -> [<<(byte_size(B)):64>>, B].
+
+-doc """
+A short public fingerprint of `Key`: the first 8 bytes of
+HMAC-SHA256(Key, `gakudan/key-id`), as lowercase hex. Stored beside a MAC so
+a node can tell a row written under another key from a tampered one.
+""".
+-spec key_id(binary()) -> binary().
+key_id(Key) ->
+    <<Id:8/binary, _/binary>> = crypto:mac(hmac, sha256, Key, ~"gakudan/key-id"),
+    binary:encode_hex(Id, lowercase).
 
 -doc "Constant-time comparison that is false, not a raise, on a length mismatch.".
 -spec equal(binary(), binary()) -> boolean().

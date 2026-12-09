@@ -103,6 +103,17 @@ run (ADR 0023).
   resumes behind where it was is visible (ADR 0027); `failed` adds
   `reason := term()`.
 
+#### `[gakudan, claim, refused]`
+
+`telemetry:execute/3`, from `gakudan_checkpointer_kura:claim_runs/3`, each
+time a candidate row is refused: its blob is over `max_bytes`, fails its MAC,
+or fails a rollback check (ADR 0027). The row is leased to `!refused` for the
+claim's TTL, so the event repeats every TTL while the row stays bad.
+
+- Measurements: `#{count := 1}`
+- Metadata: `#{run_id, reason := term(), owner_id := binary()}` (`owner_id`
+  is the claiming node)
+
 ### Stability
 
 The event names, the keys present in measurements, and the keys present in

@@ -13,7 +13,7 @@ it is safe to run without Docker. Connection is overridable via
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
--export([ckpt_key/0]).
+-export([ckpt_key/0, other_key/0]).
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2]).
 -export([
     ckpt_snapshot_round_trip/1,
@@ -37,7 +37,6 @@ it is safe to run without Docker. Connection is overridable via
     ckpt_fanout_steps_not_rollback/1,
     ckpt_load_errors_propagate/1,
     ckpt_seal_scoped_to_runs/1,
-    ckpt_seal_refused_once_keyed/1,
     resumer_refuses_rolled_back_run/1,
     lease_claim_not_starved_by_refused_rows/1,
     lease_resume_refuses_terminal/1,
@@ -50,7 +49,15 @@ it is safe to run without Docker. Connection is overridable via
     lease_fenced_write/1,
     lease_renew_holds/1,
     lease_release_frees/1,
-    lease_owned_insert/1
+    lease_owned_insert/1,
+    ckpt_wrong_key_skips/1,
+    claim_not_starved_by_large_junk/1,
+    claim_read_budget/1,
+    claim_time_bound/1,
+    claim_oversized_refused_unread/1,
+    claim_refusal_self_heals/1,
+    ckpt_rollback_turn_column_edit/1,
+    ckpt_seal_inventory_mismatch/1
 ]).
 
 -define(REPO, gakudan_test_repo).
@@ -78,7 +85,6 @@ all() ->
         ckpt_fanout_steps_not_rollback,
         ckpt_load_errors_propagate,
         ckpt_seal_scoped_to_runs,
-        ckpt_seal_refused_once_keyed,
         resumer_refuses_rolled_back_run,
         lease_claim_not_starved_by_refused_rows,
         lease_resume_refuses_terminal,
@@ -91,7 +97,15 @@ all() ->
         lease_fenced_write,
         lease_renew_holds,
         lease_release_frees,
-        lease_owned_insert
+        lease_owned_insert,
+        ckpt_wrong_key_skips,
+        claim_not_starved_by_large_junk,
+        claim_read_budget,
+        claim_time_bound,
+        claim_oversized_refused_unread,
+        claim_refusal_self_heals,
+        ckpt_rollback_turn_column_edit,
+        ckpt_seal_inventory_mismatch
     ].
 
 %%----------------------------------------------------------------------
@@ -287,22 +301,27 @@ ckpt_legacy_refused_until_sealed(_Config) ->
         #{command := update} = kura_db:query(?REPO, <<"UPDATE ", T/binary, " SET mac = NULL">>, [])
      || T <- [~"gakudan_runs", ~"gakudan_steps", ~"gakudan_tool_results"]
     ],
+    #{command := update} = kura_db:query(?REPO, ~"UPDATE gakudan_runs SET key_id = NULL", []),
     ?assertEqual({error, snapshot_unauthenticated}, gakudan_checkpointer:load_snapshot(H, RunId)),
     ?assertEqual({error, step_unauthenticated}, gakudan_checkpointer:load_step(H, RunId, ~"s-1")),
+    {ok, Inventory} = gakudan_checkpointer_kura:inventory(#{repo => ?REPO}, [RunId, ~"run-none"]),
+    ?assertEqual([RunId], maps:keys(Inventory)),
     ?assertEqual(
-        {ok, #{snapshot => 1, step => 1, tool_result => 1, skipped => []}},
-        gakudan_checkpointer_kura:seal_legacy(State, #{runs => [RunId]})
+        {ok, #{
+            sealed => [{snapshot, RunId}, {step, ~"s-1"}, {tool_result, ~"t-1"}],
+            skipped => [],
+            refused => []
+        }},
+        gakudan_checkpointer_kura:seal_legacy(State, Inventory)
     ),
     ?assertMatch({ok, #{run_id := RunId}}, gakudan_checkpointer:load_snapshot(H, RunId)),
     ?assertMatch({ok, _}, gakudan_checkpointer:load_step(H, RunId, ~"s-1")),
     ?assertMatch({ok, _}, gakudan_checkpointer:load_tool_result(H, RunId, ~"t-1")),
+    #{rows := [#{key_id := KeyId}]} = kura_db:query(?REPO, ~"SELECT key_id FROM gakudan_runs", []),
+    ?assertEqual(gakudan_key:key_id(ckpt_key()), KeyId),
     ?assertEqual(
-        {error, already_keyed},
-        gakudan_checkpointer_kura:seal_legacy(State, #{runs => [RunId]})
-    ),
-    ?assertEqual(
-        {ok, #{snapshot => 0, step => 0, tool_result => 0, skipped => []}},
-        gakudan_checkpointer_kura:seal_legacy(State, #{runs => [RunId], force => true})
+        {ok, #{sealed => [], skipped => [], refused => []}},
+        gakudan_checkpointer_kura:seal_legacy(State, Inventory)
     ).
 
 resumer_skips_tampered_run(_Config) ->
@@ -353,9 +372,10 @@ lease_claim_skips_tampered_run(_Config) ->
         ~"SELECT owner_id, mac, lease_expires_at FROM gakudan_runs WHERE run_id = 'L-bad'",
         []
     ),
-    ?assertEqual(~"!unverified", Owner),
+    ?assertEqual(~"!refused", Owner),
     ?assertEqual(binary:copy(~"0", 64), Mac),
-    ?assertMatch({{9999, _, _}, _}, Until),
+    {{Year, _, _}, _} = Until,
+    ?assert(Year < 9999),
     ?assertMatch(
         {ok, #{status := idle}},
         gakudan_checkpointer:load_snapshot(H, ~"L-good")
@@ -423,7 +443,7 @@ ckpt_rolled_back_refused(_Config) ->
     #{rows := [#{owner_id := Owner}]} = kura_db:query(
         ?REPO, ~"SELECT owner_id FROM gakudan_runs WHERE run_id = $1", [RunId]
     ),
-    ?assertEqual(~"!unverified", Owner).
+    ?assertEqual(~"!refused", Owner).
 
 ckpt_fanout_steps_not_rollback(_Config) ->
     H = checkpointer(),
@@ -473,35 +493,58 @@ ckpt_seal_scoped_to_runs(_Config) ->
         #{command := update} = kura_db:query(?REPO, <<"UPDATE ", T/binary, " SET mac = NULL">>, [])
      || T <- [~"gakudan_runs", ~"gakudan_steps"]
     ],
+    {ok, Inventory} = gakudan_checkpointer_kura:inventory(#{repo => ?REPO}, [~"S-1"]),
     ?assertEqual(
-        {ok, #{snapshot => 1, step => 0, tool_result => 0, skipped => []}},
-        gakudan_checkpointer_kura:seal_legacy(State, #{runs => [~"S-1"]})
+        {ok, #{sealed => [{snapshot, ~"S-1"}], skipped => [], refused => []}},
+        gakudan_checkpointer_kura:seal_legacy(State, Inventory)
     ),
     ?assertMatch({ok, _}, gakudan_checkpointer:load_snapshot(H, ~"S-1")),
     ?assertEqual(
         {error, snapshot_unauthenticated}, gakudan_checkpointer:load_snapshot(H, ~"S-2")
     ),
-    ?assertEqual(
-        {error, {bad_runs, []}}, gakudan_checkpointer_kura:seal_legacy(State, #{runs => []})
-    ),
-    ?assertEqual({error, {bad_runs, undefined}}, gakudan_checkpointer_kura:seal_legacy(State, #{})).
+    [
+        ?assertEqual(
+            {error, {bad_inventory, Bad}}, gakudan_checkpointer_kura:seal_legacy(State, Bad)
+        )
+     || Bad <- [#{}, [~"S-2"], #{~"S-2" => 1}, #{"S-2" => ~"d"}]
+    ].
 
-ckpt_seal_refused_once_keyed(_Config) ->
+ckpt_seal_inventory_mismatch(_Config) ->
     H = checkpointer(),
     {gakudan_checkpointer_kura, State} = H,
-    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"K-keyed", idle)),
-    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"K-forged", idle)),
-    ok = set_column(~"gakudan_runs", ~"mac", null, ~"run_id", ~"K-forged"),
-    ?assertEqual(
-        {error, already_keyed},
-        gakudan_checkpointer_kura:seal_legacy(State, #{runs => [~"K-forged"]})
+    RunId = ~"run-seal-edit",
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(RunId, idle)),
+    ok = gakudan_checkpointer:save_step(H, step(RunId, ~"s-1")),
+    [
+        #{command := update} = kura_db:query(?REPO, <<"UPDATE ", T/binary, " SET mac = NULL">>, [])
+     || T <- [~"gakudan_runs", ~"gakudan_steps"]
+    ],
+    {ok, Inventory} = gakudan_checkpointer_kura:inventory(#{repo => ?REPO}, [RunId]),
+    #{rows := [#{data := Data}]} = kura_db:query(
+        ?REPO, ~"SELECT data FROM gakudan_steps WHERE step_id = 's-1'", []
     ),
+    ok = set_column(~"gakudan_steps", ~"data", <<Data/binary, 0>>, ~"step_id", ~"s-1"),
     ?assertEqual(
-        {error, snapshot_unauthenticated}, gakudan_checkpointer:load_snapshot(H, ~"K-forged")
+        {ok, #{sealed => [], skipped => [], refused => [{RunId, inventory_mismatch}]}},
+        gakudan_checkpointer_kura:seal_legacy(State, Inventory)
     ),
+    #{rows := Macs} = kura_db:query(
+        ?REPO,
+        ~"SELECT mac FROM gakudan_runs UNION ALL SELECT mac FROM gakudan_steps",
+        []
+    ),
+    ?assertEqual([null, null], [M || #{mac := M} <- Macs]),
+    ?assertEqual(
+        {error, snapshot_unauthenticated}, gakudan_checkpointer:load_snapshot(H, RunId)
+    ),
+    ok = set_column(~"gakudan_steps", ~"data", Data, ~"step_id", ~"s-1"),
     ?assertMatch(
-        {ok, #{snapshot := 1}},
-        gakudan_checkpointer_kura:seal_legacy(State, #{runs => [~"K-forged"], force => true})
+        {ok, #{sealed := [_, _], refused := []}},
+        gakudan_checkpointer_kura:seal_legacy(State, Inventory)
+    ),
+    ?assertEqual(
+        {ok, #{sealed => [], skipped => [], refused => [{~"run-none", not_found}]}},
+        gakudan_checkpointer_kura:seal_legacy(State, #{~"run-none" => ~"d"})
     ).
 
 resumer_refuses_rolled_back_run(_Config) ->
@@ -689,6 +732,103 @@ lease_owned_insert(_Config) ->
     ).
 
 %%----------------------------------------------------------------------
+%% Claims under refusal (ADR 0027)
+%%----------------------------------------------------------------------
+
+ckpt_wrong_key_skips(_Config) ->
+    Good = checkpointer(),
+    ok = gakudan_checkpointer:save_snapshot(Good, snapshot(~"W-1", idle)),
+    Wrong = checkpointer(#{key => {?MODULE, other_key}}),
+    Refused = capture_refusals(fun() ->
+        ?assertEqual(
+            {ok, []},
+            gakudan_checkpointer:claim_runs(Wrong, ~"node-w", #{lease_ttl_ms => 60000, limit => 10})
+        )
+    end),
+    ?assertEqual([], Refused),
+    #{rows := [#{owner_id := Owner, key_id := KeyId}]} = kura_db:query(
+        ?REPO, ~"SELECT owner_id, key_id FROM gakudan_runs WHERE run_id = 'W-1'", []
+    ),
+    ?assertEqual(null, Owner),
+    ?assertEqual(gakudan_key:key_id(ckpt_key()), KeyId),
+    {ok, [#{run_id := ~"W-1"}]} = gakudan_checkpointer:claim_runs(Good, ~"node-g", #{
+        lease_ttl_ms => 60000, limit => 10
+    }).
+
+%% 60 junk rows over max_bytes, older than the good run: refused unread, so
+%% one claim gets past all of them to the good run within its time bound.
+claim_not_starved_by_large_junk(_Config) ->
+    H = checkpointer(#{claim_max_ms => 3000}),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"J-good", idle)),
+    junk(60, 8388609, ~"1 hour"),
+    {Us, {ok, Claimed}} = timer:tc(fun() ->
+        gakudan_checkpointer:claim_runs(H, ~"node-a", #{lease_ttl_ms => 60000, limit => 1})
+    end),
+    ?assertEqual([~"J-good"], [Id || #{run_id := Id} <- Claimed]),
+    ?assert(Us < 3_000_000),
+    ?assertEqual(60, refused_count()).
+
+%% Junk that has to be read (under max_bytes, failing its MAC): each claim
+%% reads at most claim_max_bytes of it, leases what it read to !refused, and
+%% the good run is reached in a bounded number of calls.
+claim_read_budget(_Config) ->
+    H = checkpointer(#{max_bytes => 65536, claim_max_bytes => 4 * 65536}),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"B-good", idle)),
+    junk(60, 65535, ~"1 hour"),
+    Claims = claim_until(H, ~"B-good", 20, []),
+    ?assertEqual(16, length(Claims)),
+    ?assertEqual(60, refused_count()).
+
+claim_time_bound(_Config) ->
+    H = checkpointer(#{claim_max_ms => 1}),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"D-good", idle)),
+    junk(20, 1024, ~"1 hour"),
+    timer:sleep(5),
+    {ok, []} = gakudan_checkpointer:claim_runs(H, ~"node-a", #{lease_ttl_ms => 60000, limit => 1}),
+    ?assert(refused_count() < 20).
+
+claim_oversized_refused_unread(_Config) ->
+    H = checkpointer(),
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(~"O-good", idle)),
+    junk(3, 8388609, ~"1 hour"),
+    Refused = capture_refusals(fun() ->
+        {ok, [#{run_id := ~"O-good"}]} = gakudan_checkpointer:claim_runs(H, ~"node-a", #{
+            lease_ttl_ms => 60000, limit => 1
+        })
+    end),
+    ?assertEqual([snapshot_too_large], lists:usort([R || #{reason := R} <- Refused])),
+    ?assertEqual(3, length(Refused)).
+
+claim_refusal_self_heals(_Config) ->
+    H = checkpointer(),
+    RunId = ~"H-1",
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(RunId, idle)),
+    #{rows := [#{mac := Mac}]} = kura_db:query(
+        ?REPO, ~"SELECT mac FROM gakudan_runs WHERE run_id = $1", [RunId]
+    ),
+    ok = set_column(~"gakudan_runs", ~"mac", binary:copy(~"0", 64), ~"run_id", RunId),
+    Refused = capture_refusals(fun() ->
+        {ok, []} = gakudan_checkpointer:claim_runs(H, ~"node-a", #{lease_ttl_ms => 1, limit => 10})
+    end),
+    ?assertMatch([#{run_id := RunId, reason := snapshot_tampered}], Refused),
+    ok = set_column(~"gakudan_runs", ~"mac", Mac, ~"run_id", RunId),
+    timer:sleep(2200),
+    {ok, [#{run_id := RunId}]} = gakudan_checkpointer:claim_runs(H, ~"node-b", #{
+        lease_ttl_ms => 60000, limit => 10
+    }).
+
+ckpt_rollback_turn_column_edit(_Config) ->
+    H = checkpointer(),
+    RunId = ~"run-turn-edit",
+    ok = gakudan_checkpointer:save_snapshot(H, snapshot(RunId, running)),
+    ok = gakudan_checkpointer:save_step(H, (step(RunId, ~"s-1"))#{turn => 3}),
+    ?assertEqual({error, snapshot_rolled_back}, gakudan_checkpointer:load_snapshot(H, RunId)),
+    #{command := update} = kura_db:query(
+        ?REPO, ~"UPDATE gakudan_steps SET turn = 0 WHERE run_id = $1", [RunId]
+    ),
+    ?assertEqual({error, snapshot_rolled_back}, gakudan_checkpointer:load_snapshot(H, RunId)).
+
+%%----------------------------------------------------------------------
 %% Helpers
 %%----------------------------------------------------------------------
 
@@ -703,6 +843,60 @@ ckpt_opts() ->
     #{repo => ?REPO, key => {?MODULE, ckpt_key}}.
 
 ckpt_key() -> binary:copy(~"c", 32).
+
+other_key() -> binary:copy(~"o", 32).
+
+junk(N, Size, Age) ->
+    #{command := insert} = kura_db:query(
+        ?REPO,
+        <<
+            "INSERT INTO gakudan_runs (run_id, status, last_step, data, mac, key_id, updated_at, "
+            "inserted_at) SELECT 'junk-' || g, 'idle', 0, convert_to(repeat('x', $1), 'UTF8'), "
+            "repeat('0', 64), $2, now() - interval '",
+            Age/binary,
+            "', now() FROM generate_series(1, $3) AS g"
+        >>,
+        [Size, gakudan_key:key_id(ckpt_key()), N]
+    ),
+    ok.
+
+refused_count() ->
+    #{rows := [#{n := N}]} = kura_db:query(
+        ?REPO, ~"SELECT count(*) AS n FROM gakudan_runs WHERE owner_id = '!refused'", []
+    ),
+    N.
+
+claim_until(_H, _RunId, 0, _Acc) ->
+    ct:fail(good_run_never_claimed);
+claim_until(H, RunId, N, Acc) ->
+    T0 = erlang:monotonic_time(millisecond),
+    {ok, Claimed} = gakudan_checkpointer:claim_runs(H, ~"node-a", #{
+        lease_ttl_ms => 60000, limit => 1
+    }),
+    Acc1 = [erlang:monotonic_time(millisecond) - T0 | Acc],
+    case [Id || #{run_id := Id} <- Claimed] of
+        [RunId] -> lists:reverse(Acc1);
+        [] -> claim_until(H, RunId, N - 1, Acc1)
+    end.
+
+capture_refusals(Fun) ->
+    Self = self(),
+    Ref = make_ref(),
+    ok = telemetry:attach(
+        Ref, [gakudan, claim, refused], fun(_E, _M, Meta, _) -> Self ! {Ref, Meta} end, undefined
+    ),
+    try
+        _ = Fun(),
+        drain_refusals(Ref, [])
+    after
+        telemetry:detach(Ref)
+    end.
+
+drain_refusals(Ref, Acc) ->
+    receive
+        {Ref, Meta} -> drain_refusals(Ref, [Meta | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
 
 step(RunId, StepId) ->
     #{
