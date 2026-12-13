@@ -29,6 +29,7 @@ stream_does_not_follow_redirect_test() ->
     ),
     ?assertMatch({exception, {http_error, 307, _}}, last_event(Ref)),
     ?assertEqual([], mcp_stub_server:calls(Target)),
+    ?assertEqual(1, length(mcp_stub_server:calls(Origin))),
     stop([Origin, Target]).
 
 complete_truncates_error_body_test() ->

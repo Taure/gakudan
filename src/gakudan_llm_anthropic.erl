@@ -65,7 +65,7 @@ do_complete(ApiKey, Req, Opts) ->
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, gakudan_http:excerpt(RespBody)}};
+            {error, gakudan_http:http_error(Code, RespBody)};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -327,7 +327,7 @@ stream_loop(ReqId, Subscriber, Ref, Pending, Acc, Timeout) ->
             Subscriber ! {gakudan_llm_stream, Ref, {exception, Reason}},
             {error, Reason};
         {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} ->
-            Err = {http_error, Code, gakudan_http:excerpt(Body)},
+            Err = gakudan_http:http_error(Code, Body),
             Subscriber ! {gakudan_llm_stream, Ref, {exception, Err}},
             {error, Err};
         gakudan_llm_cancel ->

@@ -7,6 +7,23 @@ and gakudan uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **Outbound HTTP no longer lets the upstream steer the client** (#84). Every
+  request goes through `gakudan_http`:
+  - Redirects are not followed. A `3xx` from `base_url` or an MCP `token_url`
+    is now `{http_error, 3xx, Body}`, classified `fatal`, so a configured
+    fallback falls through on it. httpc already turned a `301`/`302`/`303` on
+    a POST into a GET, so in practice only a `307`/`308` (for example a
+    trailing-slash or http-to-https redirect) changes behaviour: point
+    `base_url` at the final URL.
+  - A `Retry-After` never makes httpc re-send a request on its own, even after
+    the caller has given up; `gakudan_llm_retry` owns retries.
+  - `{http_error, Code, Body}` and `{token_http_error, Code, Body}` carry at
+    most the first 1024 bytes of the body, cut on a UTF-8 character boundary.
+  - On a stream, a whole non-`200` response (for example `204`) is an error at
+    once instead of a `transient` timeout.
+
 ### Added
 
 - **OAuth 2.1 for the MCP client.** `gakudan_mcp_client` auth gains

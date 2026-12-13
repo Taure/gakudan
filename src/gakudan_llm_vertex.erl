@@ -49,7 +49,7 @@ do_complete(#{model := Model} = Req, Opts, Project, Location, Token) ->
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             gakudan_llm_anthropic:parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, gakudan_http:excerpt(RespBody)}};
+            {error, gakudan_http:http_error(Code, RespBody)};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -101,7 +101,7 @@ stream_loop(ReqId, Sub, Ref, Pending, Acc, Timeout) ->
             Sub ! {gakudan_llm_stream, Ref, {exception, Reason}},
             {error, Reason};
         {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} ->
-            Err = {http_error, Code, gakudan_http:excerpt(Body)},
+            Err = gakudan_http:http_error(Code, Body),
             Sub ! {gakudan_llm_stream, Ref, {exception, Err}},
             {error, Err};
         gakudan_llm_cancel ->

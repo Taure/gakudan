@@ -256,7 +256,7 @@ http_post(State, BodyMap, RetryOn401) ->
                             %% Token may have been revoked early: refetch once.
                             http_post(State1#state{token_cache = undefined}, BodyMap, false);
                         _ ->
-                            {error, {http_error, 401, gakudan_http:excerpt(RespBody)}, State1}
+                            {error, gakudan_http:http_error(401, RespBody), State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} when Code >= 200, Code < 300 ->
                     case decode_body(RespBody) of
@@ -264,7 +264,7 @@ http_post(State, BodyMap, RetryOn401) ->
                         {error, Reason} -> {error, Reason, State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} ->
-                    {error, {http_error, Code, gakudan_http:excerpt(RespBody)}, State1};
+                    {error, gakudan_http:http_error(Code, RespBody), State1};
                 {error, Reason} ->
                     {error, Reason, State1}
             end;

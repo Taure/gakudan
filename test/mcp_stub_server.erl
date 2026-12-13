@@ -50,7 +50,7 @@ calls(#{pid := Pid}) ->
     receive
         {calls, Calls} -> Calls
     after 1000 ->
-        []
+        error(stub_unresponsive)
     end.
 
 set_handler(#{pid := Pid}, Handler) ->

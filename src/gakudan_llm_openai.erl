@@ -31,8 +31,9 @@ JSON `arguments` decoded into `input`.
 `usage.input_tokens` excludes cached prompt tokens, which are reported as
 `cache_read_input_tokens`, matching the Anthropic backend.
 
-Redirects are not followed, and error terms carry at most the first 1024
-bytes of a response body, because the upstream is untrusted.
+Requests go through `gakudan_http`: redirects are not followed, a
+`Retry-After` never triggers a silent re-send, and error terms carry at most
+the first 1024 bytes of a response body, because the upstream is untrusted.
 
 Non-streaming: gakudan replays the completed response as stream events, and
 `gakudan:cancel/1` cannot abort a request already in flight.
@@ -49,7 +50,6 @@ Non-streaming: gakudan replays the completed response as stream events, and
 -define(DEFAULT_MAX_TOKENS, 4096).
 -define(DEFAULT_TIMEOUT, 60_000).
 -define(STRUCTURED_OUTPUT_NAME, ~"structured_output").
--define(MAX_ERROR_BODY, 1024).
 -define(DENIED_HEADERS, [
     "authorization",
     "proxy-authorization",
@@ -82,12 +82,11 @@ do_complete(Headers, Req, Opts) ->
     ok = ensure_inets(),
     Body = iolist_to_binary(json:encode(build_body(Req, Opts))),
     Request = {api_url(Opts), Headers, "application/json", Body},
-    HttpOpts = [{timeout, maps:get(timeout, Opts, ?DEFAULT_TIMEOUT)}, {autoredirect, false}],
-    case httpc:request(post, Request, HttpOpts, [{body_format, binary}]) of
+    case gakudan_http:post(Request, maps:get(timeout, Opts, ?DEFAULT_TIMEOUT)) of
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} when is_binary(RespBody) ->
             parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, excerpt(RespBody)}};
+            {error, gakudan_http:http_error(Code, RespBody)};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -276,7 +275,7 @@ parse_response(Body) ->
     try
         {ok, response(json:decode(Body))}
     catch
-        error:_ -> {error, {invalid_response, excerpt(Body)}}
+        error:_ -> {error, {invalid_response, gakudan_http:excerpt(Body)}}
     end.
 
 response(#{} = Decoded) ->
@@ -366,20 +365,6 @@ usage(Usage) ->
 
 count(N) when is_integer(N), N >= 0 -> N;
 count(_) -> 0.
-
-excerpt(Body) when is_binary(Body) ->
-    binary:copy(utf8_prefix(binary:part(Body, 0, min(byte_size(Body), ?MAX_ERROR_BODY))));
-excerpt(_) ->
-    <<>>.
-
-%% Cutting at a byte count can split a UTF-8 character. The error is shown to
-%% the model on the next turn, and a split character makes json:encode fail on
-%% every later request, so drop the incomplete tail.
-utf8_prefix(Part) ->
-    case unicode:characters_to_binary(Part) of
-        {incomplete, Valid, _} when is_binary(Valid) -> Valid;
-        _ -> Part
-    end.
 
 -doc "The completions endpoint: `base_url` followed by `/chat/completions`.".
 -spec api_url(map()) -> string().
