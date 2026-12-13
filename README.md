@@ -76,7 +76,7 @@ Swap in `planner_coder:run_stub()` for a two-agent handoff with a tool call.
 | Router | `gakudan_router` | `round_robin`, `handoff`, `manager`, `loop`, `auto` | Decides whose turn is next. |
 | Blackboard | (private) | gen_server + ETS | Append-only transcript with subscriber pub/sub. |
 | Tool | `gakudan_tool` | bring your own | JSON schema + `run/1` callback. Tool calls in a turn run in parallel. |
-| LLM backend | `gakudan_llm` | `anthropic`, `gemini`, `vertex`, `stub`, `fallback`, `retry` | One callback: `complete(req, opts) -> response`. |
+| LLM backend | `gakudan_llm` | `anthropic`, `openai`, `gemini`, `vertex`, `stub`, `fallback`, `retry` | One callback: `complete(req, opts) -> response`. |
 | Validator | `gakudan_validator` | `json` | Validates structured (`response_format`) output against a schema. |
 | Context transform | `gakudan_context` | `trim` | Compacts the transcript before each LLM call. |
 | Guardrail | `gakudan_guardrail` | bring your own | Allow / block / transform at the LLM boundary. |
@@ -109,7 +109,7 @@ for a fuller example (N rounds of debaters + a forced synthesiser turn).
 
 ## Running against a real model
 
-Set `ANTHROPIC_API_KEY` (or `GEMINI_API_KEY`), then:
+Set `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY`, or `GEMINI_API_KEY`), then:
 
 ```erlang
 {ok, _Pid, RunId} = gakudan:start_run(#{
@@ -135,6 +135,29 @@ audit) without any code change:
 ```erlang
 llm => {gakudan_llm_anthropic, #{base_url => ~"https://sekisho.internal/anthropic"}}
 ```
+
+`gakudan_llm_openai` speaks the OpenAI Chat Completions format, which most
+providers and self-hosted servers also serve (Mistral, vLLM, Ollama, Berget).
+Point `base_url` at the API root; the backend appends `/chat/completions`.
+`extra_headers` adds headers to every request, for example a run id a gateway
+records per call:
+
+```erlang
+RunId = ~"run-2026-12-13-1",
+{ok, _Pid, RunId} = gakudan:start_run(#{
+    run_id => RunId,
+    agents => [scanner],
+    router => {gakudan_router_round_robin, #{}},
+    llm    => {gakudan_llm_openai, #{
+        api_key       => Key,
+        base_url      => ~"https://sekisho.internal/openai/v1",
+        extra_headers => [{~"x-sekisho-run-id", RunId}]
+    }}
+}).
+```
+
+Checkpoints keep `extra_headers` as given, so never put a secret there. See
+[ADR 0024](docs/adr/0024-openai-compatible-backend.md).
 
 ## Generation options and structured output
 

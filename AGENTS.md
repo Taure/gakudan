@@ -31,7 +31,8 @@ Sister libs: **gakudan_metrics** (Prometheus + Grafana), **gakudan_otel**
 **This repo** is the runtime at the centre of the stack. It ships the MCP
 *client* (madoguchi is the server side); saiten grades its runs; sekisho can sit
 behind its `gakudan_llm` backends (point `gakudan_llm_anthropic` /
-`gakudan_llm_gemini` at the gateway with a `base_url` opt); the sister libs plug
+`gakudan_llm_gemini` at the gateway with a `base_url` opt, or
+`gakudan_llm_openai` at its OpenAI-compatible route); the sister libs plug
 into its telemetry, ticket, and dashboard seams.
 
 ## Design pillars
@@ -47,7 +48,7 @@ into its telemetry, ticket, and dashboard seams.
 ## Scope - what belongs here
 
 - **In:** the behaviours, the run / blackboard / router / turn machinery, the
-  LLM adapters (Anthropic, Gemini, Vertex, stub), streaming, persistence, the
+  LLM adapters (Anthropic, OpenAI-compatible, Gemini, Vertex, stub), streaming, persistence, the
   MCP client, guardrails, audit, budgets, the examples.
 - **Out:** BEAM clustering / distributed Erlang (no `net_kernel`, global
   registry, or run migration). Horizontal scale-out and HA are done by
