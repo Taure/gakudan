@@ -13,18 +13,26 @@ control plane). The model id comes from the agent's `model/0` callback.
 - `base_url`: the API root the backend appends `/chat/completions` to.
   Defaults to `https://api.openai.com/v1`.
 - `extra_headers`: `[{Name, Value}]` sent on every request, for example a
-  gateway's run or trace id. Names and values are binaries or strings. They
-  cannot replace `authorization` or `content-type`, and must not contain CR or
-  LF. Checkpoints store the run's LLM options, so do not put secrets here.
+  gateway's run or trace id. Names and values are binaries or strings; a name
+  must be a valid header token and a value visible ASCII. They cannot set
+  `authorization`, `content-type`, `host` or any framing or hop-by-hop header.
+  Checkpoints store the run's LLM options, so do not put secrets here.
 - `max_tokens`: default output cap when the request has none (4096).
 - `max_tokens_param`: `max_tokens` (default) or `max_completion_tokens`, the
-  body field that carries the output cap.
+  body field that carries the output cap. Reasoning models count their hidden
+  reasoning against `max_completion_tokens`, so give them a larger cap.
 - `timeout`: HTTP timeout in milliseconds (60000).
 
 Tool calls are translated in both directions: outgoing `tool_use` blocks
 become assistant `tool_calls`, outgoing `tool_result` blocks become `tool`
 role messages, and incoming `tool_calls` become `tool_use` blocks with their
 JSON `arguments` decoded into `input`.
+
+`usage.input_tokens` excludes cached prompt tokens, which are reported as
+`cache_read_input_tokens`, matching the Anthropic backend.
+
+Redirects are not followed, and error terms carry at most the first 1024
+bytes of a response body, because the upstream is untrusted.
 
 Non-streaming: gakudan replays the completed response as stream events, and
 `gakudan:cancel/1` cannot abort a request already in flight.
@@ -41,6 +49,21 @@ Non-streaming: gakudan replays the completed response as stream events, and
 -define(DEFAULT_MAX_TOKENS, 4096).
 -define(DEFAULT_TIMEOUT, 60_000).
 -define(STRUCTURED_OUTPUT_NAME, ~"structured_output").
+-define(MAX_ERROR_BODY, 1024).
+-define(DENIED_HEADERS, [
+    "authorization",
+    "proxy-authorization",
+    "content-type",
+    "content-length",
+    "transfer-encoding",
+    "host",
+    "connection",
+    "te",
+    "trailer",
+    "upgrade",
+    "keep-alive",
+    "expect"
+]).
 
 -spec complete(gakudan_llm:request(), map()) -> {ok, gakudan_llm:response()} | {error, term()}.
 complete(Req, Opts) ->
@@ -59,12 +82,12 @@ do_complete(Headers, Req, Opts) ->
     ok = ensure_inets(),
     Body = iolist_to_binary(json:encode(build_body(Req, Opts))),
     Request = {api_url(Opts), Headers, "application/json", Body},
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
-    case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
+    HttpOpts = [{timeout, maps:get(timeout, Opts, ?DEFAULT_TIMEOUT)}, {autoredirect, false}],
+    case httpc:request(post, Request, HttpOpts, [{body_format, binary}]) of
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} when is_binary(RespBody) ->
             parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, RespBody}};
+            {error, {http_error, Code, excerpt(RespBody)}};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -72,29 +95,44 @@ do_complete(Headers, Req, Opts) ->
 -doc """
 The request headers: the bearer key followed by any `extra_headers`.
 
-Returns `{error, {invalid_header, Name}}` when an extra header would replace
-`authorization` or `content-type`, or carries CR or LF.
+Returns `{error, {invalid_header, Entry}}` for an entry that is not a
+`{Name, Value}` pair of binaries or strings, and `{error, {invalid_header,
+Name}}` for a name that is not a header token or is reserved, or a value that
+is not visible ASCII.
 """.
 -spec headers(binary(), map()) -> {ok, [{string(), string()}]} | {error, term()}.
 headers(Key, Opts) ->
-    Extra = maps:get(extra_headers, Opts, []),
-    case [Name || {Name, Value} <- Extra, not valid_header(Name, Value)] of
-        [] ->
-            Auth = {"authorization", "Bearer " ++ to_list(Key)},
-            {ok, [Auth | [{to_list(N), to_list(V)} || {N, V} <- Extra]]};
-        [Bad | _] ->
-            {error, {invalid_header, Bad}}
+    case extra_headers(maps:get(extra_headers, Opts, []), []) of
+        {ok, Extra} -> {ok, [{"authorization", "Bearer " ++ to_list(Key)} | Extra]};
+        {error, _} = Error -> Error
     end.
 
-valid_header(Name, Value) ->
-    N = string:lowercase(to_list(Name)),
+extra_headers([], Acc) ->
+    {ok, lists:reverse(Acc)};
+extra_headers([{Name, Value} | Rest], Acc) when
+    (is_binary(Name) orelse is_list(Name)), (is_binary(Value) orelse is_list(Value))
+->
+    N = to_list(Name),
     V = to_list(Value),
-    N =/= "" andalso
-        not lists:member(N, ["authorization", "content-type"]) andalso
-        no_line_break(N) andalso no_line_break(V).
+    case valid_name(N) andalso lists:all(fun field_char/1, V) of
+        true -> extra_headers(Rest, [{N, V} | Acc]);
+        false -> {error, {invalid_header, Name}}
+    end;
+extra_headers([Bad | _], _Acc) ->
+    {error, {invalid_header, Bad}};
+extra_headers(Bad, _Acc) ->
+    {error, {invalid_header, Bad}}.
 
-no_line_break(S) ->
-    not lists:any(fun(C) -> C =:= $\r orelse C =:= $\n end, S).
+valid_name(N) ->
+    N =/= [] andalso lists:all(fun token_char/1, N) andalso
+        not lists:member(string:lowercase(N), ?DENIED_HEADERS).
+
+token_char(C) when is_integer(C), C >= $a, C =< $z -> true;
+token_char(C) when is_integer(C), C >= $A, C =< $Z -> true;
+token_char(C) when is_integer(C), C >= $0, C =< $9 -> true;
+token_char(C) -> lists:member(C, "!#$%&'*+-.^_`|~").
+
+field_char(C) -> is_integer(C) andalso (C =:= $\t orelse (C >= 16#20 andalso C =< 16#7E)).
 
 -doc """
 Build the JSON-encodable Chat Completions body from a gakudan request.
@@ -227,56 +265,60 @@ translate_tools(Tools) ->
 -doc """
 Decode a Chat Completions response into a gakudan response.
 
-The first choice is used. A response that carries tool calls always has stop
-reason `tool_use`, whatever its `finish_reason`, because some servers report
-`stop` alongside tool calls.
+The first choice is used. The stop reason is `tool_use` exactly when the
+response carries tool calls, whatever its `finish_reason`, because servers
+disagree on it. A `refusal` becomes a text block with stop reason `refusal`.
+A body that is not the expected shape returns `{error, {invalid_response,
+Excerpt}}`.
 """.
 -spec parse_response(binary()) -> {ok, gakudan_llm:response()} | {error, term()}.
 parse_response(Body) ->
-    try json:decode(Body) of
-        #{} = Decoded -> {ok, decoded_response(Decoded)};
-        _ -> {error, {invalid_response, Body}}
+    try
+        {ok, response(json:decode(Body))}
     catch
-        error:_ -> {error, {invalid_response, Body}}
+        error:_ -> {error, {invalid_response, excerpt(Body)}}
     end.
 
-decoded_response(Decoded) ->
+response(#{} = Decoded) ->
     {Content, Stop} =
         case maps:get(~"choices", Decoded, []) of
-            [#{} = Choice | _] -> parse_choice(Choice);
-            _ -> {[], end_turn}
+            [] -> {[], end_turn};
+            [#{~"message" := #{} = Message} = Choice | _] -> choice(Message, Choice)
         end,
     Base = #{stop_reason => Stop, content => Content},
     case maps:get(~"usage", Decoded, null) of
-        #{} = Usage -> Base#{usage => parse_usage(Usage)};
-        _ -> Base
+        #{} = Usage -> Base#{usage => usage(Usage)};
+        null -> Base
     end.
 
-parse_choice(Choice) ->
-    Message = maps:get(~"message", Choice, #{}),
-    Text =
-        case maps:get(~"content", Message, null) of
-            T when is_binary(T), T =/= <<>> -> [#{type => text, text => T}];
-            _ -> []
-        end,
+choice(Message, Choice) ->
     Calls =
         case maps:get(~"tool_calls", Message, null) of
-            L when is_list(L) -> [parse_tool_call(C) || #{} = C <- L];
-            _ -> []
+            null -> [];
+            L when is_list(L) -> [tool_use(C) || C <- L]
         end,
-    Stop =
-        case Calls of
-            [] -> finish_reason(maps:get(~"finish_reason", Choice, null));
-            _ -> tool_use
-        end,
-    {Text ++ Calls, Stop}.
+    Refusal = maps:get(~"refusal", Message, null),
+    Text = text(maps:get(~"content", Message, null)),
+    if
+        Calls =/= [] -> {Text ++ Calls, tool_use};
+        is_binary(Refusal), Refusal =/= <<>> -> {[#{type => text, text => Refusal}], refusal};
+        true -> {Text, finish_reason(maps:get(~"finish_reason", Choice, null))}
+    end.
 
-parse_tool_call(Call) ->
-    Function = maps:get(~"function", Call, #{}),
+text(null) ->
+    [];
+text(T) when is_binary(T) ->
+    [#{type => text, text => T} || T =/= <<>>];
+text(Parts) when is_list(Parts) ->
+    text(iolist_to_binary([T || #{~"type" := ~"text", ~"text" := T} <- Parts, is_binary(T)])).
+
+tool_use(#{~"function" := #{~"name" := Name} = Function} = Call) when
+    is_binary(Name), Name =/= <<>>
+->
     #{
         type => tool_use,
         id => tool_call_id(Call),
-        name => maps:get(~"name", Function, <<>>),
+        name => Name,
         input => arguments(maps:get(~"arguments", Function, <<>>))
     }.
 
@@ -302,29 +344,33 @@ arguments(_) ->
 
 %% Map known finish_reason values to atoms via an explicit whitelist. An
 %% untrusted upstream (a gateway behind base_url) could otherwise feed novel
-%% values into binary_to_atom and exhaust the atom table.
+%% values into binary_to_atom and exhaust the atom table. Tool use is decided
+%% from the parsed calls, so `tool_calls` without any calls is not `tool_use`.
 finish_reason(~"stop") -> end_turn;
 finish_reason(~"length") -> max_tokens;
-finish_reason(~"tool_calls") -> tool_use;
-finish_reason(~"function_call") -> tool_use;
 finish_reason(~"content_filter") -> refusal;
 finish_reason(null) -> end_turn;
 finish_reason(_) -> unknown.
 
-parse_usage(Usage) ->
+usage(Usage) ->
+    Prompt = count(maps:get(~"prompt_tokens", Usage, 0)),
     Base = #{
-        input_tokens => count(maps:get(~"prompt_tokens", Usage, 0)),
-        output_tokens => count(maps:get(~"completion_tokens", Usage, 0))
+        input_tokens => Prompt, output_tokens => count(maps:get(~"completion_tokens", Usage, 0))
     },
     case maps:get(~"prompt_tokens_details", Usage, null) of
-        #{~"cached_tokens" := Cached} when is_integer(Cached), Cached >= 0 ->
-            Base#{cache_read_input_tokens => Cached};
+        #{~"cached_tokens" := Cached} when is_integer(Cached), Cached > 0, Cached =< Prompt ->
+            Base#{input_tokens => Prompt - Cached, cache_read_input_tokens => Cached};
         _ ->
             Base
     end.
 
 count(N) when is_integer(N), N >= 0 -> N;
 count(_) -> 0.
+
+excerpt(Body) when is_binary(Body) ->
+    binary:copy(binary:part(Body, 0, min(byte_size(Body), ?MAX_ERROR_BODY)));
+excerpt(_) ->
+    <<>>.
 
 -doc "The completions endpoint: `base_url` followed by `/chat/completions`.".
 -spec api_url(map()) -> string().
