@@ -45,11 +45,11 @@ do_complete(#{model := Model} = Req, Opts, Project, Location, Token) ->
     Body = vertex_body(Req, Opts),
     Request = {Url, auth_headers(Token), "application/json", iolist_to_binary(json:encode(Body))},
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
-    case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
+    case gakudan_http:post(Request, Timeout) of
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             gakudan_llm_anthropic:parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, RespBody}};
+            {error, {http_error, Code, gakudan_http:excerpt(RespBody)}};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -74,14 +74,7 @@ do_stream(#{model := Model} = Req, Opts, Project, Location, Token, Subscriber) -
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
     Ref = maps:get(stream_request_id, Opts),
     Subscriber ! {gakudan_llm_stream, Ref, {start, #{model => Model}}},
-    case
-        httpc:request(
-            post,
-            Request,
-            [{timeout, Timeout}],
-            [{sync, false}, {stream, self}, {receiver, self()}, {body_format, binary}]
-        )
-    of
+    case gakudan_http:post_stream(Request, Timeout) of
         {ok, ReqId} ->
             stream_loop(
                 ReqId, Subscriber, Ref, <<>>, gakudan_llm_anthropic:fresh_stream_acc(), Timeout
@@ -107,9 +100,10 @@ stream_loop(ReqId, Sub, Ref, Pending, Acc, Timeout) ->
         {http, {ReqId, {error, Reason}}} ->
             Sub ! {gakudan_llm_stream, Ref, {exception, Reason}},
             {error, Reason};
-        {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} when Code >= 400 ->
-            Sub ! {gakudan_llm_stream, Ref, {exception, {http_error, Code, Body}}},
-            {error, {http_error, Code, Body}};
+        {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} ->
+            Err = {http_error, Code, gakudan_http:excerpt(Body)},
+            Sub ! {gakudan_llm_stream, Ref, {exception, Err}},
+            {error, Err};
         gakudan_llm_cancel ->
             _ = httpc:cancel_request(ReqId),
             Sub ! {gakudan_llm_stream, Ref, {cancelled, #{}}},

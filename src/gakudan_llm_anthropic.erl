@@ -61,11 +61,11 @@ do_complete(ApiKey, Req, Opts) ->
     ],
     Request = {api_url(Opts), Headers, "application/json", iolist_to_binary(json:encode(Body))},
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
-    case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
+    case gakudan_http:post(Request, Timeout) of
         {ok, {{_, 200, _}, _RespHdrs, RespBody}} ->
             parse_response(RespBody);
         {ok, {{_, Code, _}, _, RespBody}} ->
-            {error, {http_error, Code, RespBody}};
+            {error, {http_error, Code, gakudan_http:excerpt(RespBody)}};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -283,14 +283,7 @@ do_stream(ApiKey, Req, Opts, Subscriber) ->
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
     Ref = maps:get(stream_request_id, Opts),
     Subscriber ! {gakudan_llm_stream, Ref, {start, #{model => maps:get(model, Req)}}},
-    case
-        httpc:request(
-            post,
-            Request,
-            [{timeout, Timeout}],
-            [{sync, false}, {stream, self}, {receiver, self()}, {body_format, binary}]
-        )
-    of
+    case gakudan_http:post_stream(Request, Timeout) of
         {ok, ReqId} ->
             stream_loop(ReqId, Subscriber, Ref, <<>>, fresh_stream_acc(), Timeout);
         {error, Reason} ->
@@ -333,9 +326,10 @@ stream_loop(ReqId, Subscriber, Ref, Pending, Acc, Timeout) ->
         {http, {ReqId, {error, Reason}}} ->
             Subscriber ! {gakudan_llm_stream, Ref, {exception, Reason}},
             {error, Reason};
-        {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} when Code >= 400 ->
-            Subscriber ! {gakudan_llm_stream, Ref, {exception, {http_error, Code, Body}}},
-            {error, {http_error, Code, Body}};
+        {http, {ReqId, {{_, Code, _}, _Hdrs, Body}}} ->
+            Err = {http_error, Code, gakudan_http:excerpt(Body)},
+            Subscriber ! {gakudan_llm_stream, Ref, {exception, Err}},
+            {error, Err};
         gakudan_llm_cancel ->
             _ = httpc:cancel_request(ReqId),
             Subscriber ! {gakudan_llm_stream, Ref, {cancelled, #{}}},
