@@ -168,7 +168,9 @@ The Anthropic backend marks the system prompt and tool definitions with
 `cache_control: ephemeral` automatically, so multi-turn runs hit prompt
 caching at ~10% of the uncached input-token rate.
 
-For Gemini, swap in `gakudan_llm_gemini` and set `GEMINI_API_KEY`. Agents
+For Gemini, swap in `gakudan_llm_gemini` and set `GEMINI_API_KEY`. For any
+OpenAI-compatible provider, use `gakudan_llm_openai` with `OPENAI_API_KEY`
+and a `base_url`. Agents
 declare their model via the `model/0` callback, so you can mix
 `claude-sonnet-4-6` (your planner) with `claude-haiku-4-5` (cheap tool-using
 coder) in the same run.

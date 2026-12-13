@@ -31,16 +31,21 @@ could send a header beyond its own fixed set.
   Anthropic-shaped messages. The backend maps `tool_use` blocks to assistant
   `tool_calls` (arguments as a JSON string), each `tool_result` to a `tool`
   role message placed before any text in the same message, and the reverse on
-  the response. A response with tool calls is `tool_use` whatever its
-  `finish_reason`, because some servers report `stop` alongside tool calls.
-  `finish_reason` maps through a whitelist, as in the other backends, so an
-  untrusted gateway cannot grow the atom table.
+  the response. The stop reason is `tool_use` exactly when the response
+  carries tool calls: servers disagree on `finish_reason` (some report `stop`
+  alongside calls, some `tool_calls` with none), and a `tool_use` with no calls
+  would make the turn loop call the model again for nothing. Other
+  `finish_reason` values map through a whitelist, as in the other backends, so
+  an untrusted gateway cannot grow the atom table. A `refusal` becomes a text
+  block with stop reason `refusal`.
 - **`extra_headers` option.** `[{Name, Value}]` sent on every request. The
   caller chooses the run id (`start_run/1` accepts `run_id`) and puts the same
   value in a header, so every call of the run carries it without a core
-  change. Extra headers cannot replace `authorization` or `content-type` and
-  cannot contain CR or LF; a bad header returns
-  `{error, {invalid_header, Name}}` before anything is sent.
+  change. A name must be an RFC 9110 token and a value visible ASCII, and
+  `authorization`, `content-type`, `host` and the framing and hop-by-hop
+  headers are refused, so a header built from untrusted input cannot add a
+  second credential or smuggle a request. A bad entry returns
+  `{error, {invalid_header, _}}` before anything is sent.
 - **Structured output** uses `response_format: {type: json_schema}`; the reply
   comes back as a JSON text block, which `gakudan_structured` already decodes.
 - **The output cap field** is `max_tokens` by default, the field compatible
@@ -48,6 +53,17 @@ could send a header beyond its own fixed set.
   field OpenAI's reasoning models require.
 - **Non-streaming for now.** Only `complete/2`. gakudan replays the result as
   stream events.
+- **The upstream is untrusted.** Redirects are not followed
+  (`autoredirect` is off): a followed redirect lets a hostile gateway point
+  the node at internal addresses, and a novel scheme crashes httpc with the
+  request, key included, in the crash report. Error terms carry at most 1024
+  bytes of a response body, because they are logged, checkpointed and shown to
+  the model on the next turn. A body that is not the expected shape is
+  `{error, {invalid_response, Excerpt}}`.
+- **Usage** reports `input_tokens` without cached prompt tokens, which go in
+  `cache_read_input_tokens`. OpenAI's `prompt_tokens` includes them, and the
+  turn loop adds both fields, so passing `prompt_tokens` through would count
+  cached tokens twice against budgets.
 - Malformed tool-call `arguments` pass through as `#{~"arguments" => Raw}` so
   the tool reports the problem, instead of failing the turn.
 
@@ -64,6 +80,10 @@ could send a header beyond its own fixed set.
 
 **Negative.**
 
+- The existing backends still follow redirects and copy whole bodies into
+  errors; that is fixed separately (issue #84).
+- No response size limit: httpc reads the whole body. A cap needs async
+  streaming with a byte counter, which fits a future `stream_call/3`.
 - No token streaming, and `gakudan:cancel/1` cannot abort a request in flight;
   it takes effect when the request returns. A `stream_call/3` can follow.
 - Checkpoints store a run's LLM options and redact only `api_key`,

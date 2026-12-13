@@ -48,8 +48,9 @@ into its telemetry, ticket, and dashboard seams.
 ## Scope - what belongs here
 
 - **In:** the behaviours, the run / blackboard / router / turn machinery, the
-  LLM adapters (Anthropic, OpenAI-compatible, Gemini, Vertex, stub), streaming, persistence, the
-  MCP client, guardrails, audit, budgets, the examples.
+  LLM adapters (Anthropic, OpenAI-compatible, Gemini, Vertex, stub),
+  streaming, persistence, the MCP client, guardrails, audit, budgets, the
+  examples.
 - **Out:** BEAM clustering / distributed Erlang (no `net_kernel`, global
   registry, or run migration). Horizontal scale-out and HA are done by
   shared-nothing nodes coordinating through the shared checkpointer store
