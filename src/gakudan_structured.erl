@@ -9,7 +9,7 @@ model into a structured object in one of two shapes:
 
 - A forced `tool_use` block named `structured_output` whose `input` is the
   object (the Anthropic / Vertex path).
-- A `text` block whose body is a JSON document (the Gemini path).
+- A `text` block whose body is a JSON document (the Gemini and OpenAI paths).
 
 This module recovers the object from either shape and runs an optional
 `gakudan_validator` over it. See
