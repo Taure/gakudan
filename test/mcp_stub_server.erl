@@ -7,7 +7,7 @@
 %% response back as application/json. Connection: close after each
 %% request.
 
--export([start/1, start/2, stop/1, port/1, calls/1, set_handler/2]).
+-export([start/1, start/2, stop/1, port/1, url/1, calls/1, set_handler/2]).
 -export([init/3]).
 
 -record(state, {
@@ -43,12 +43,14 @@ stop(#{pid := Pid, socket := Socket}) ->
 
 port(#{port := P}) -> P.
 
+url(#{port := P}) -> "http://127.0.0.1:" ++ integer_to_list(P).
+
 calls(#{pid := Pid}) ->
     Pid ! {calls, self()},
     receive
         {calls, Calls} -> Calls
     after 1000 ->
-        []
+        error(stub_unresponsive)
     end.
 
 set_handler(#{pid := Pid}, Handler) ->
@@ -117,12 +119,13 @@ safe_decode(B) ->
 
 invoke_handler(H, Body) ->
     try H(Body) of
-        Map when is_map(Map) -> {200, json:encode(Map)};
-        {Map, _Hdrs} when is_map(Map) -> {200, json:encode(Map)};
-        {Status, IoData} when is_integer(Status) -> {Status, IoData}
+        Map when is_map(Map) -> {200, [], json:encode(Map)};
+        {Map, _Hdrs} when is_map(Map) -> {200, [], json:encode(Map)};
+        {Status, IoData} when is_integer(Status) -> {Status, [], IoData};
+        {Status, Hdrs, IoData} when is_integer(Status), is_list(Hdrs) -> {Status, Hdrs, IoData}
     catch
         Class:Reason ->
-            {500, iolist_to_binary(io_lib:format("handler error: ~p:~p", [Class, Reason]))}
+            {500, [], iolist_to_binary(io_lib:format("handler error: ~p:~p", [Class, Reason]))}
     end.
 
 read_request(Socket) ->
@@ -173,17 +176,20 @@ read_body(Socket, Method, Path, Headers, N) ->
             Err
     end.
 
-send_response(Socket, {Status, Body}) ->
+send_response(Socket, {Status, Extra, Body}) ->
     Bin = iolist_to_binary(Body),
     StatusLine = io_lib:format("HTTP/1.1 ~p ~s\r\n", [Status, status_text(Status)]),
+    ExtraLines = [[Name, ": ", Value, "\r\n"] || {Name, Value} <- Extra],
     Headers = io_lib:format(
-        "content-type: application/json\r\ncontent-length: ~p\r\nconnection: close\r\n\r\n",
+        "content-type: application/json\r\ncontent-length: ~p\r\nconnection: close\r\n",
         [byte_size(Bin)]
     ),
-    gen_tcp:send(Socket, [StatusLine, Headers, Bin]).
+    gen_tcp:send(Socket, [StatusLine, Headers, ExtraLines, "\r\n", Bin]).
 
 status_text(200) -> "OK";
 status_text(400) -> "Bad Request";
+status_text(302) -> "Found";
+status_text(307) -> "Temporary Redirect";
 status_text(401) -> "Unauthorized";
 status_text(500) -> "Internal Server Error";
 status_text(_) -> "OK".

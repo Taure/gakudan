@@ -256,7 +256,7 @@ http_post(State, BodyMap, RetryOn401) ->
                             %% Token may have been revoked early: refetch once.
                             http_post(State1#state{token_cache = undefined}, BodyMap, false);
                         _ ->
-                            {error, {http_error, 401, RespBody}, State1}
+                            {error, gakudan_http:http_error(401, RespBody), State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} when Code >= 200, Code < 300 ->
                     case decode_body(RespBody) of
@@ -264,7 +264,7 @@ http_post(State, BodyMap, RetryOn401) ->
                         {error, Reason} -> {error, Reason, State1}
                     end;
                 {ok, {{_, Code, _}, _Hdrs, RespBody}} ->
-                    {error, {http_error, Code, RespBody}, State1};
+                    {error, gakudan_http:http_error(Code, RespBody), State1};
                 {error, Reason} ->
                     {error, Reason, State1}
             end;
@@ -277,7 +277,7 @@ do_post(State, BodyMap, AuthHeaders) ->
     Headers = [{"accept", "application/json"} | AuthHeaders],
     Body = iolist_to_binary(json:encode(BodyMap)),
     Request = {Url, Headers, "application/json", Body},
-    httpc:request(post, Request, [{timeout, State#state.timeout}], [{body_format, binary}]).
+    gakudan_http:post(Request, State#state.timeout).
 
 decode_body(<<>>) ->
     {error, empty_response};
@@ -338,11 +338,11 @@ fetch_token(#{token_url := Url, client_id := Id, client_secret := Secret} = Cfg,
             "application/x-www-form-urlencoded",
             Form
         },
-    case httpc:request(post, Request, [{timeout, Timeout}], [{body_format, binary}]) of
+    case gakudan_http:post(Request, Timeout) of
         {ok, {{_, Code, _}, _Hdrs, Body}} when Code >= 200, Code < 300 ->
             parse_token(Body);
         {ok, {{_, Code, _}, _Hdrs, Body}} ->
-            {error, {token_http_error, Code, Body}};
+            {error, {token_http_error, Code, gakudan_http:excerpt(Body)}};
         {error, Reason} ->
             {error, Reason}
     end.

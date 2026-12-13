@@ -136,6 +136,10 @@ audit) without any code change:
 llm => {gakudan_llm_anthropic, #{base_url => ~"https://sekisho.internal/anthropic"}}
 ```
 
+Redirects are not followed, for the LLM backends and the MCP client alike:
+point `base_url` (and an MCP `token_url`) at the final URL. A `3xx` comes back
+as `{http_error, 3xx, Body}`.
+
 `gakudan_llm_openai` speaks the OpenAI Chat Completions format, which most
 providers and self-hosted servers also serve (Mistral, vLLM, Ollama, Berget).
 Point `base_url` at the API root; the backend appends `/chat/completions`.

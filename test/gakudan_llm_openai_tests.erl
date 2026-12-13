@@ -522,7 +522,30 @@ first_bad_header_reported_test() ->
         gakudan_llm_openai:headers(~"k", #{extra_headers => Extra})
     ).
 
+%%% Over HTTP
+
+complete_round_trip_test() ->
+    {ok, _} = application:ensure_all_started(inets),
+    {ok, S} = mcp_stub_server:start(fun(_) -> choice(#{content => ~"pong"}, ~"stop") end),
+    {ok, Resp} = gakudan_llm_openai:complete(req(#{}), http_opts(S)),
+    ?assertEqual([#{type => text, text => ~"pong"}], maps:get(content, Resp)),
+    ?assertEqual(end_turn, maps:get(stop_reason, Resp)),
+    mcp_stub_server:stop(S).
+
+complete_error_status_test() ->
+    {ok, _} = application:ensure_all_started(inets),
+    Big = binary:copy(~"e", 5000),
+    {ok, S} = mcp_stub_server:start(fun(_) -> {503, Big} end),
+    ?assertEqual(
+        {error, {http_error, 503, binary:part(Big, 0, 1024)}},
+        gakudan_llm_openai:complete(req(#{}), http_opts(S))
+    ),
+    mcp_stub_server:stop(S).
+
 %%% Helpers
+
+http_opts(S) ->
+    #{api_key => ~"k", base_url => list_to_binary(mcp_stub_server:url(S))}.
 
 req(Extra) ->
     maps:merge(
