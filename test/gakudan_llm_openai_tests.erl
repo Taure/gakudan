@@ -369,6 +369,25 @@ invalid_response_body_bounded_test() ->
     {error, {invalid_response, Excerpt}} = gakudan_llm_openai:parse_response(Big),
     ?assertMatch(<<_:1024/binary>>, Excerpt).
 
+excerpt_never_splits_utf8_test() ->
+    [
+        begin
+            Body = <<(binary:copy(~"a", Pad))/binary, "ééé tail"/utf8>>,
+            {error, {invalid_response, <<Ex/binary>>}} = gakudan_llm_openai:parse_response(
+                <<"{", Body/binary>>
+            ),
+            ?assert(byte_size(Ex) =< 1024),
+            ?assert(is_binary(unicode:characters_to_binary(Ex))),
+            ?assert(is_binary(iolist_to_binary(json:encode(Ex))))
+        end
+     || Pad <- [1017, 1018, 1019, 1020, 1021, 1022]
+    ],
+    Ascii = binary:copy(~"x", 5000),
+    {error, {invalid_response, <<A/binary>>}} = gakudan_llm_openai:parse_response(Ascii),
+    ?assertEqual(1024, byte_size(A)),
+    {error, {invalid_response, Short}} = gakudan_llm_openai:parse_response(~"é!"),
+    ?assertEqual(~"é!", Short).
+
 %%% Endpoint, key and headers
 
 api_url_test() ->

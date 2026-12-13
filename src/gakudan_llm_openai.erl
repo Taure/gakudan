@@ -368,9 +368,18 @@ count(N) when is_integer(N), N >= 0 -> N;
 count(_) -> 0.
 
 excerpt(Body) when is_binary(Body) ->
-    binary:copy(binary:part(Body, 0, min(byte_size(Body), ?MAX_ERROR_BODY)));
+    binary:copy(utf8_prefix(binary:part(Body, 0, min(byte_size(Body), ?MAX_ERROR_BODY))));
 excerpt(_) ->
     <<>>.
+
+%% Cutting at a byte count can split a UTF-8 character. The error is shown to
+%% the model on the next turn, and a split character makes json:encode fail on
+%% every later request, so drop the incomplete tail.
+utf8_prefix(Part) ->
+    case unicode:characters_to_binary(Part) of
+        {incomplete, Valid, _} when is_binary(Valid) -> Valid;
+        _ -> Part
+    end.
 
 -doc "The completions endpoint: `base_url` followed by `/chat/completions`.".
 -spec api_url(map()) -> string().
