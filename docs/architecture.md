@@ -54,6 +54,8 @@ be wrapped behind an async dispatcher in your own code.
 An *LLM backend* implements `gakudan_llm`. The library ships:
 
 - `gakudan_llm_anthropic` - Anthropic Messages API adapter.
+- `gakudan_llm_openai` - OpenAI-compatible Chat Completions adapter (OpenAI,
+  Mistral, vLLM, Ollama, Berget, gateways).
 - `gakudan_llm_gemini` - Google Gemini adapter.
 - `gakudan_llm_vertex` - Google Vertex AI adapter.
 - `gakudan_llm_stub` - deterministic stub for tests and offline demos.
