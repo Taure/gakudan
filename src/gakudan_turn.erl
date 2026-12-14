@@ -4,8 +4,6 @@
 -export([run/10, run/11]).
 -export([run_tools/4]).
 
--define(MAX_TOOL_ITERATIONS, 10).
-
 -type audit_ctx() :: #{
     audit => gakudan_audit:handle(),
     actor => map(),
@@ -96,6 +94,7 @@ run(
         resolved_tools => ResolvedTools,
         model => Model,
         request_options => RequestOptions,
+        max_tool_iterations => gakudan_agent:max_tool_iterations(AgentMod),
         turn => Turn,
         checkpointer => Checkpointer,
         llm_mod => LlmMod,
@@ -111,7 +110,9 @@ run(
 loop(Ctx, Msgs, N) ->
     loop(Ctx, Msgs, N, #{tokens_in => 0, tokens_out => 0, llm_calls => 0}).
 
-loop(_Ctx, _Msgs, N, Usage) when N >= ?MAX_TOOL_ITERATIONS ->
+loop(#{max_tool_iterations := Max, bb := BB}, _Msgs, N, Usage) when N >= Max ->
+    Note = <<"turn stopped at its tool iteration limit (", (integer_to_binary(Max))/binary, ")">>,
+    {ok, _} = gakudan_blackboard:append(BB, system, Note),
     {ok, Usage};
 loop(Ctx, Msgs, N, Usage) ->
     #{

@@ -33,9 +33,18 @@ blackboard (under the `structured_output` key) and the transcript. See
 """.
 -callback request_options() -> map().
 
--export([request_options/1]).
+-doc """
+Optional cap on the model calls one turn makes while the model keeps asking
+for tools. A turn that reaches it ends, and a `system` entry in the transcript
+says so. Default: 10.
+""".
+-callback max_tool_iterations() -> pos_integer().
 
--optional_callbacks([request_options/0]).
+-export([request_options/1, max_tool_iterations/1]).
+
+-optional_callbacks([request_options/0, max_tool_iterations/0]).
+
+-define(DEFAULT_MAX_TOOL_ITERATIONS, 10).
 
 -doc "Resolve an agent module's optional request_options callback, defaulting to `#{}`.".
 -spec request_options(module()) -> map().
@@ -44,3 +53,14 @@ request_options(Mod) ->
         true -> Mod:request_options();
         false -> #{}
     end.
+
+-doc "Resolve an agent module's optional max_tool_iterations callback, defaulting to 10.".
+-spec max_tool_iterations(module()) -> pos_integer().
+max_tool_iterations(Mod) ->
+    case erlang:function_exported(Mod, max_tool_iterations, 0) of
+        true -> positive(Mod, Mod:max_tool_iterations());
+        false -> ?DEFAULT_MAX_TOOL_ITERATIONS
+    end.
+
+positive(_Mod, N) when is_integer(N), N > 0 -> N;
+positive(Mod, Other) -> error({bad_max_tool_iterations, Mod, Other}).

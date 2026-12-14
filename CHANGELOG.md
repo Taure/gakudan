@@ -7,6 +7,14 @@ and gakudan uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **An agent sets how many tool calls one turn may make**, with the optional
+  `max_tool_iterations/0` callback (default 10, as before). A turn that
+  reaches its limit now leaves a `system` entry in the transcript saying so;
+  before, it ended without a trace, and the tool calls of that turn were lost
+  to the next one.
+
 ### Security
 
 - **Outbound HTTP no longer lets the upstream steer the client** (#84). Every
