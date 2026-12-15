@@ -17,7 +17,7 @@ this library backs, an operator needs a hard ceiling: stop the run before it
 spends past a limit, not after.
 
 `max_turns` is the only existing brake, and it counts turns, not cost - a
-single turn can make up to `?MAX_TOOL_ITERATIONS` LLM calls. So a budget is a
+single turn can make up to its agent's `max_tool_iterations` (default 10) LLM calls. So a budget is a
 distinct, orthogonal control.
 
 The usual tension applies. Token caps are a universal, non-opinionated
@@ -76,7 +76,7 @@ hard-stop is the honest default for a cost ceiling).
 
 The check is at turn-dispatch boundaries, not before every individual LLM call
 inside a turn's tool loop. So a budget can overshoot by at most one turn (one
-fanout round), each turn bounded by `?MAX_TOOL_ITERATIONS` calls. Intra-turn
+fanout round), each turn bounded by its agent's `max_tool_iterations` calls. Intra-turn
 enforcement is a possible refinement; turn-boundary granularity keeps the
 counter in one place (the statem) and is sufficient for a ceiling.
 
