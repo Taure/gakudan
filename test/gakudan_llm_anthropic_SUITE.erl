@@ -45,7 +45,9 @@
     temperature_warning_once/1,
     unknown_block_warning_once/1,
     timeout_per_family/1,
-    refusal_stop_details_parsed/1
+    refusal_stop_details_parsed/1,
+    stop_details_are_bounded/1,
+    stream_refuses_forced_tool_choice/1
 ]).
 
 all() ->
@@ -92,7 +94,9 @@ all() ->
         temperature_warning_once,
         unknown_block_warning_once,
         timeout_per_family,
-        refusal_stop_details_parsed
+        refusal_stop_details_parsed,
+        stop_details_are_bounded,
+        stream_refuses_forced_tool_choice
     ].
 
 empty_system_passes_through(_Config) ->
@@ -782,6 +786,8 @@ forced_tool_choice_per_model(_Config) ->
     ],
     Accepted = [
         ~"claude-haiku-5-5",
+        ~"claude-opus-5-4",
+        ~"claude-sonnet-5-4",
         ~"claude-opus-5",
         ~"claude-sonnet-5",
         ~"claude-fable-5",
@@ -868,7 +874,14 @@ timeout_per_family(_Config) ->
     ?assertEqual(60000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-4-6", #{})),
     ?assertEqual(
         5000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-5-5", #{timeout => 5000})
-    ).
+    ),
+    ?assertEqual(1, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-4-6", #{timeout => 1})),
+    [
+        ?assertEqual(
+            60000, gakudan_llm_anthropic:request_timeout(~"claude-sonnet-4-6", #{timeout => T}), T
+        )
+     || T <- [0, -1, ~"5000"]
+    ].
 
 refusal_stop_details_parsed(_Config) ->
     Raw = iolist_to_binary(
@@ -900,6 +913,32 @@ refusal_stop_details_parsed(_Config) ->
         #{stop_reason := refusal, stop_details := #{category := ~"bio"}},
         gakudan_llm_anthropic:finalise(apply_all(Events))
     ).
+
+stop_details_are_bounded(_Config) ->
+    Raw = iolist_to_binary(
+        json:encode(#{
+            ~"content" => [],
+            ~"stop_reason" => ~"refusal",
+            ~"stop_details" => #{
+                ~"category" => binary:copy(~"c", 100), ~"explanation" => binary:copy(~"e", 2000)
+            }
+        })
+    ),
+    {ok, #{stop_details := #{category := C, explanation := E}}} =
+        gakudan_llm_anthropic:parse_response(Raw),
+    ?assertEqual({64, 1024}, {byte_size(C), byte_size(E)}).
+
+stream_refuses_forced_tool_choice(_Config) ->
+    Req = (claude5_req())#{tool_choice => any},
+    Opts = #{api_key => ~"k", stream_request_id => make_ref()},
+    ?assertEqual(
+        {error, {unsupported, {tool_choice, any}}},
+        gakudan_llm_anthropic:stream_call(Req, Opts, self())
+    ),
+    receive
+        {gakudan_llm_stream, _, _} = Msg -> ct:fail({sent, Msg})
+    after 0 -> ok
+    end.
 
 log(Event, #{config := #{pid := Pid}}) ->
     Pid ! {captured_log, Event}.
