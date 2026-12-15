@@ -5,7 +5,9 @@ for the set of in-flight runs (`running`, `idle`, `awaiting_human`), and
 respawns each one. See ADR 0004.
 
 One bad snapshot must not block the rest: a failed resume is logged,
-marked `{error, resume_failed}` in the checkpointer, and skipped.
+marked `{error, resume_failed}` in the checkpointer, and skipped. A snapshot
+that does not authenticate, or is terminal (ADR 0027), is logged and skipped
+without being touched, so nothing in it runs and nothing overwrites it.
 """.
 
 -behaviour(gen_server).
@@ -51,9 +53,19 @@ do_resume() ->
 resume_all(Handle) ->
     case gakudan_checkpointer:list_active(Handle) of
         {ok, RunIds} ->
-            lists:foreach(fun(RunId) -> resume_one(Handle, RunId) end, RunIds);
+            lists:foreach(fun(RunId) -> guarded(Handle, RunId) end, RunIds);
         {error, Reason} ->
             ?LOG_ERROR(#{event => gakudan_list_active_failed, reason => Reason})
+    end.
+
+guarded(Handle, RunId) ->
+    try
+        resume_one(Handle, RunId)
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(#{
+                event => gakudan_resume_crashed, run_id => RunId, class => Class, reason => Reason
+            })
     end.
 
 resume_one(Handle, RunId) ->
@@ -63,11 +75,11 @@ resume_one(Handle, RunId) ->
         #{system_time => erlang:system_time()},
         StartMeta
     ),
-    case gakudan_checkpointer:load_snapshot(Handle, RunId) of
+    case load(Handle, RunId) of
         {ok, Snapshot} ->
             try_resume(Handle, Snapshot);
         {error, Reason} ->
-            ?LOG_ERROR(#{
+            ?LOG_WARNING(#{
                 event => gakudan_resume_load_failed,
                 run_id => RunId,
                 reason => Reason
@@ -79,6 +91,17 @@ resume_one(Handle, RunId) ->
             )
     end.
 
+load(Handle, RunId) ->
+    case gakudan_checkpointer:load_snapshot(Handle, RunId) of
+        {ok, Snapshot} ->
+            case gakudan_checkpointer:resumable(Snapshot) of
+                ok -> {ok, Snapshot};
+                {error, _} = Err -> Err
+            end;
+        {error, _} = Err ->
+            Err
+    end.
+
 try_resume(Handle, #{run_id := RunId, config := Config} = Snapshot) ->
     StartMeta = #{run_id => RunId},
     try gakudan_runs_sup:resume_run(Config, Snapshot) of
@@ -86,7 +109,10 @@ try_resume(Handle, #{run_id := RunId, config := Config} = Snapshot) ->
             telemetry:execute(
                 [gakudan, resume, succeeded],
                 #{system_time => erlang:system_time()},
-                StartMeta
+                StartMeta#{
+                    turn => maps:get(turn, Snapshot, undefined),
+                    last_step => maps:get(last_step, Snapshot, undefined)
+                }
             );
         {error, Reason} ->
             mark_failed(Handle, Snapshot, Reason),

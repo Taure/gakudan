@@ -36,7 +36,9 @@ build_snapshot(Handle, {SrcRunId, StepId}, NewRunId) ->
                 {ok, Step} ->
                     {ok, fork_snapshot(Snapshot, Step, NewRunId)};
                 {error, not_found} ->
-                    {error, {step_not_found, StepId}}
+                    {error, {step_not_found, StepId}};
+                {error, Reason} ->
+                    {error, {step_unreadable, StepId, Reason}}
             end;
         {error, Reason} ->
             {error, {source_run_not_found, SrcRunId, Reason}}

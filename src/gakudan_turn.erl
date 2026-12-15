@@ -306,7 +306,9 @@ complete_with_idempotency(Ctx, Iter, Req) ->
                             Ok;
                         {error, _} = Err ->
                             Err
-                    end
+                    end;
+                {error, Reason} ->
+                    {error, {checkpoint, Reason}}
             end
     end.
 
@@ -553,7 +555,9 @@ run_one_tool(Ctx, Iter, ToolUseId, Name, #{run := RunFun, idempotent := Idempote
                             Ok;
                         {error, _} = Err ->
                             Err
-                    end
+                    end;
+                {error, Reason} ->
+                    {error, {checkpoint, Reason}}
             end
     end.
 
