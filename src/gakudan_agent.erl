@@ -40,11 +40,49 @@ says so. Default: 10.
 """.
 -callback max_tool_iterations() -> pos_integer().
 
--export([request_options/1, max_tool_iterations/1]).
+-doc """
+Optional per-run tool list, receiving the agent's opts from the run config.
 
--optional_callbacks([request_options/0, max_tool_iterations/0]).
+`tools/0` is arity-0, so an agent module's tools are fixed at compile time. That
+is fine for a stateless tool and wrong for anything that must be scoped per run
+or per tenant - a memory namespace, an MCP client name, a per-tenant allow-list.
+Declare `tools/1` instead and the opts from `{Module, Opts}` in the run config's
+`agents` list are passed through:
+
+```erlang
+tools(#{namespace := NS}) ->
+    [{my_memory_tool, #{namespace => NS}}].
+```
+
+Same widening `m:gakudan_tool` did for `spec/0` -> `spec/1` in
+[ADR 0006](docs/adr/0006-mcp-client.md). `tools/1` wins when both are exported.
+
+Scoping must come from the run config, never from LLM-supplied tool input: a
+model that can choose its own namespace can read another tenant's data.
+""".
+-callback tools(Opts :: map()) -> [tool_spec()].
+
+-export([request_options/1, max_tool_iterations/1, tools/2]).
+
+%% tools/0 and tools/1 are both optional and `tools/2` picks at runtime, the
+%% same shape gakudan_tool uses for spec/0 + spec/1 (ADR 0006). An agent with
+%% no tools may now declare neither.
+-optional_callbacks([request_options/0, max_tool_iterations/0, tools/0, tools/1]).
 
 -define(DEFAULT_MAX_TOOL_ITERATIONS, 10).
+
+-doc "Resolve an agent's tools, preferring the opts-aware `tools/1`.".
+-spec tools(module(), map()) -> [tool_spec()].
+tools(Mod, Opts) ->
+    case erlang:function_exported(Mod, tools, 1) of
+        true ->
+            Mod:tools(Opts);
+        false ->
+            case erlang:function_exported(Mod, tools, 0) of
+                true -> Mod:tools();
+                false -> []
+            end
+    end.
 
 -doc "Resolve an agent module's optional request_options callback, defaulting to `#{}`.".
 -spec request_options(module()) -> map().
