@@ -44,3 +44,5 @@ with a new one.
 | [0023](0023-run-leasing.md) | Run leasing for horizontal scale-out |
 | [0024](0024-openai-compatible-backend.md) | OpenAI-compatible backend |
 | [0025](0025-keyed-audit-chain.md) | Keyed audit chain |
+| [0025](0025-mcp-protocol-2026-07-28.md) | MCP client: protocol revision 2026-07-28 (stateless core) |
+| [0026](0026-mcp-protocol-2026-07-28.md) | MCP client: protocol revision 2026-07-28 (stateless core) |
