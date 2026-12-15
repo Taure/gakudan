@@ -4,7 +4,9 @@ Date: 2026-05-26
 
 ## Status
 
-Accepted (v0.5).
+Accepted (v0.5). The integrity design of the default sink is amended by
+[ADR 0025](0025-keyed-audit-chain.md): the chain is keyed, ordered by a
+per-run sequence, and verified without decoding.
 
 ## Context
 
@@ -76,9 +78,9 @@ default, mirroring the checkpointer:
 
 ```erlang
 %% per run
-audit => {gakudan_audit_kura, #{repo => my_repo, on_error => fail_closed}}
+audit => {gakudan_audit_kura, #{repo => my_repo, key => KeyRef, on_error => fail_closed}}
 %% or app env
-{gakudan, [{default_audit, {gakudan_audit_kura, #{repo => my_repo}}}]}
+{gakudan, [{default_audit, {gakudan_audit_kura, #{repo => my_repo, key => KeyRef}}}]}
 ```
 
 With no sink configured, every audit call is a no-op - zero cost, behaves as
@@ -146,7 +148,8 @@ a run's events oldest-first by id even when several share a whole-second
 `inserted_at`. (UUIDv7 via `jhn_uuid` would serve the same role if that dep is
 later pulled into core.)
 
-**Integrity.** Rows are hash-chained per run. Each row stores
+**Integrity.** Superseded by [ADR 0025](0025-keyed-audit-chain.md); the
+original design follows. Rows are hash-chained per run. Each row stores
 `event_hash = sha256(deterministic(event))` (detects an edited row) and
 `row_hash = sha256(prev_hash <> event_hash)`, linking it to the run's previous
 row so deletions and insertions break the chain too. `verify/2` walks the
