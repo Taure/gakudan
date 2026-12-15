@@ -69,8 +69,8 @@ big_error_server(Code) ->
     {Big, Server}.
 
 assert_excerpt(Big, Body) ->
-    ?assertEqual(binary:part(Big, 0, 1024), Body),
-    ?assertEqual(1024, binary:referenced_byte_size(Body)).
+    ?assertEqual(binary:part(Big, 0, 512), Body),
+    ?assertEqual(512, binary:referenced_byte_size(Body)).
 
 stop(Servers) ->
     [mcp_stub_server:stop(S) || S <- Servers],

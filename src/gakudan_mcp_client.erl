@@ -301,10 +301,9 @@ bounded(Text, Secrets) when is_binary(Text) ->
 bounded(Text, _) ->
     truncate(Text).
 
-truncate(Text) when is_binary(Text), byte_size(Text) > ?MAX_ERROR_TEXT ->
-    binary:part(Text, 0, ?MAX_ERROR_TEXT);
+%% gakudan_http:excerpt/1 keeps a cut from ending inside a UTF-8 character.
 truncate(Text) when is_binary(Text) ->
-    Text;
+    gakudan_http:excerpt(binary:part(Text, 0, min(byte_size(Text), ?MAX_ERROR_TEXT)));
 truncate(Other) ->
     json_type(Other).
 

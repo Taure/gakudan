@@ -539,7 +539,12 @@ error_payloads_are_bounded(_Config) ->
             auth => {oauth2, #{token_url => Url, client_id => ~"c", client_secret => ~"s"}}
         }),
     ?assertEqual(512, byte_size(TBody)),
-    mcp_stub_server:stop(Token).
+    mcp_stub_server:stop(Token),
+    Split = <<(binary:copy(~"x", 511))/binary, "\x{e5}\x{e5}"/utf8>>,
+    {ok, Utf8} = mcp_stub_server:start(fun(_) -> {500, Split} end),
+    {error, {handshake_failed, {http_error, 500, Cut}}} = start_client(Utf8),
+    ?assertEqual(binary:copy(~"x", 511), Cut),
+    mcp_stub_server:stop(Utf8).
 
 errors_redact_secrets(_Config) ->
     process_flag(trap_exit, true),
