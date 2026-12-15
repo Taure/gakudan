@@ -119,7 +119,9 @@ forward_synthetic(Subscriber, Ref, #{content := Content}) ->
                         {tool_use_input_delta, #{
                             id => Id,
                             partial_json => iolist_to_binary(json:encode(Input))
-                        }}}
+                        }}};
+            (_) ->
+                ok
         end,
         Content
     ).
