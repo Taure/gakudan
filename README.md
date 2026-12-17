@@ -351,7 +351,8 @@ Matcher vocabulary in [`docs/adr/0002-eval-harness.md`](docs/adr/0002-eval-harne
 
 `gakudan` emits `:telemetry` events at every run, turn, LLM request, tool
 call, and router decision boundary. `[gakudan, llm, request, stop]` carries
-`tokens_in` and `tokens_out`, so per-team cost telemetry comes for free.
+`tokens_in` (uncached input), `tokens_cache_read`, `tokens_cache_write` and
+`tokens_out`, so per-team cost telemetry comes for free.
 
 ```erlang
 telemetry:attach(my_handler, [gakudan, llm, request, stop], fun(_, M, Meta, _) ->

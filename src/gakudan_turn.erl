@@ -97,6 +97,7 @@ run(
         model => Model,
         request_options => RequestOptions,
         max_tool_iterations => gakudan_agent:max_tool_iterations(AgentMod),
+        tool_result_budget => gakudan_agent:tool_result_budget(AgentMod),
         turn => Turn,
         checkpointer => Checkpointer,
         llm_mod => LlmMod,
@@ -145,10 +146,10 @@ loop(Ctx, Msgs, N, Usage) ->
                     case {StructuredSchema, Stop, tool_calls(Content, StructuredSchema)} of
                         {undefined, tool_use, ToolUses} ->
                             ToolResults = run_tools(Ctx, N, ResolvedTools, ToolUses),
-                            loop(Ctx, Msgs ++ turns(Content, ToolResults), N + 1, Usage1);
+                            loop(Ctx, next(Ctx, Msgs, Content, ToolResults), N + 1, Usage1);
                         {_, tool_use, [_ | _] = ToolUses} ->
                             ToolResults = run_tools(Ctx, N, ResolvedTools, ToolUses),
-                            loop(Ctx, Msgs ++ turns(Content, ToolResults), N + 1, Usage1);
+                            loop(Ctx, next(Ctx, Msgs, Content, ToolResults), N + 1, Usage1);
                         {undefined, _, _} ->
                             case guard(Ctx, output, collect_text(Content)) of
                                 {block, Block} ->
@@ -168,6 +169,13 @@ loop(Ctx, Msgs, N, Usage) ->
                 {error, Reason} ->
                     error({llm_error, Reason})
             end
+    end.
+
+next(Ctx, Msgs, Content, ToolResults) ->
+    Next = Msgs ++ turns(Content, ToolResults),
+    case maps:get(tool_result_budget, Ctx, undefined) of
+        undefined -> Next;
+        Budget -> gakudan_tool_results:elide(Next, Budget)
     end.
 
 %% The assistant turn goes back verbatim, thinking blocks included: models
@@ -390,11 +398,18 @@ stream_with_telemetry(RunId, AgentId, Turn, LMod, Model, Req, LOpts, Stream) ->
                     Usage = maps:get(usage, Resp, #{input_tokens => 0, output_tokens => 0}),
                     Measurements = #{
                         tokens_in => maps:get(input_tokens, Usage, 0),
-                        tokens_out => maps:get(output_tokens, Usage, 0)
+                        tokens_out => maps:get(output_tokens, Usage, 0),
+                        tokens_cache_read => maps:get(cache_read_input_tokens, Usage, 0),
+                        tokens_cache_write => maps:get(cache_creation_input_tokens, Usage, 0)
                     },
                     {Ok, Measurements, StartMeta#{outcome => ok}};
                 {error, Reason} = Err ->
-                    Measurements = #{tokens_in => 0, tokens_out => 0},
+                    Measurements = #{
+                        tokens_in => 0,
+                        tokens_out => 0,
+                        tokens_cache_read => 0,
+                        tokens_cache_write => 0
+                    },
                     {Err, Measurements, StartMeta#{outcome => error, reason => Reason}}
             end
         end
