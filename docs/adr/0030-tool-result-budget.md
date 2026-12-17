@@ -43,16 +43,23 @@ counts only uncached input, hid it.
   grows again from there. Assistant turns, which are never elided, cannot keep
   the turn over budget and force a stub on every call. A stub is never
   rewritten, so the start of the conversation changes only at a batch and a
-  provider's prompt cache covers it in between.
+  provider's prompt cache covers it in between. Batching needs `max_tokens`
+  above the size of the newest `keep` results; below that, elision stubs one
+  message per call.
 - **The stub replaces stored messages**, not only what is sent, so the next call
   starts from the same prefix and a resumed turn replays the same messages.
 - **`[gakudan, llm, request, stop]` gains `tokens_cache_read` and
-  `tokens_cache_write`.** `tokens_in` keeps its meaning (uncached input), so
-  existing consumers are unchanged.
+  `tokens_cache_write`.** `tokens_in` keeps its meaning, so existing consumers
+  are unchanged: uncached input on the Anthropic, Vertex and OpenAI backends.
+  The Gemini backend reports `promptTokenCount`, which includes cached input,
+  and no cache read yet.
 
 ## Consequences
 
-- A long tool loop costs roughly linear, not quadratic, in its number of calls.
+- The tool-output part of a long loop grows linearly in its number of calls,
+  not quadratically. Assistant turns, including large `tool_use` inputs such as
+  whole files written, are still resent on every call, and each stub adds a few
+  tokens per call.
 - The model loses the text of old tool output. A read-only tool can be called
   again to see it, at the cost of a call. The agent chooses `max_tokens` and
   `keep` to trade that against resending.

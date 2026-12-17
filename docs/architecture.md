@@ -110,7 +110,8 @@ Every interesting boundary in a run is wrapped in a `:telemetry` event:
 - `[gakudan, turn, start | stop]` - one pair per agent turn, with `outcome`
   (`ok | failed`) and `duration` on stop.
 - `[gakudan, llm, request, *]` - span around each LLM call, with `tokens_in`
-  (uncached input), `tokens_cache_read`, `tokens_cache_write` and `tokens_out`
+  (uncached input, except on Gemini, whose count includes cached input),
+  `tokens_cache_read`, `tokens_cache_write` and `tokens_out`
   in stop measurements.
 - `[gakudan, tool, run, *]` - span around each tool dispatch.
 - `[gakudan, router, decide, *]` - span around each router decision, with

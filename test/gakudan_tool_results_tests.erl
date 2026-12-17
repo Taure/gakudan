@@ -65,12 +65,34 @@ bad_budget_test() ->
         gakudan_agent:tool_result_budget(agent_with_bad_budget_mod)
     ).
 
+infinite_budget_test() ->
+    {module, _} = code:ensure_loaded(agent_with_infinite_budget_mod),
+    Bad = #{max_tokens => infinity, keep => 1},
+    ?assertError(
+        {bad_tool_result_budget, agent_with_infinite_budget_mod, Bad},
+        gakudan_agent:tool_result_budget(agent_with_infinite_budget_mod)
+    ).
+
+stubs_do_not_count_test() ->
+    Once = gakudan_tool_results:elide(conversation(4, 400), #{max_tokens => 10, keep => 2}),
+    ?assertEqual(Once, gakudan_tool_results:elide(Once, #{max_tokens => 200, keep => 1})).
+
+block_content_test() ->
+    Blocks = [#{type => text, text => binary:copy(~"x", 4000)}],
+    Msgs = [
+        #{role => user, content => [#{type => tool_result, tool_use_id => Id, content => Blocks}]}
+     || Id <- [~"a", ~"b"]
+    ],
+    [#{content := [#{content := Stub}]}, Last] =
+        gakudan_tool_results:elide(Msgs, #{max_tokens => 1000, keep => 1}),
+    ?assertMatch(<<"[elided: ", _/binary>>, Stub),
+    ?assertEqual(lists:last(Msgs), Last).
+
 no_budget_test() ->
     {module, _} = code:ensure_loaded(agent_with_tool_cap_mod),
     ?assertEqual(undefined, gakudan_agent:tool_result_budget(agent_with_tool_cap_mod)).
 
 turn_elides_test() ->
-    ok = counter_tool_mod:reset(),
     {ok, Script} = gakudan_llm_stub_script:start_link(
         lists:duplicate(6, {tool_use, ~"big_tool", #{}}) ++ [{text, ~"done"}]
     ),
@@ -92,9 +114,21 @@ turn_elides_test() ->
         []
     ),
     gen_server:stop(Script),
-    Last = lists:max([N || {N, _} <- ets:tab2list(Tab)]),
-    [{_, Sent}] = ets:lookup(Tab, Last),
-    ?assertEqual([stub, stub, stub, stub, full, full], kinds(Sent)).
+    gen_server:stop(BB),
+    Calls = [kinds(Sent) || {_, Sent} <- lists:sort(ets:tab2list(Tab))],
+    true = ets:delete(Tab),
+    ?assertEqual(
+        [
+            [],
+            [full],
+            [full, full],
+            [full, full, full],
+            [stub, stub, full, full],
+            [stub, stub, full, full, full],
+            [stub, stub, stub, stub, full, full]
+        ],
+        Calls
+    ).
 
 conversation(N, Bytes) ->
     lists:append([
