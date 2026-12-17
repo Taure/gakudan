@@ -232,6 +232,16 @@ The default trims oldest entries to fit a token budget (pinning the first N);
 implement `gakudan_context` to summarise or retrieve instead. See
 [ADR 0019](docs/adr/0019-context-compaction.md).
 
+Inside a turn, a long tool loop resends every earlier tool result on every
+call. An agent can cap that with `tool_result_budget/0`: once the tool output
+still in full passes `max_tokens`, all but the newest `keep` tool-result
+messages get a one-line stub. See
+[ADR 0030](docs/adr/0030-tool-result-budget.md).
+
+```erlang
+tool_result_budget() -> #{max_tokens => 20000, keep => 3}.
+```
+
 ## Fork from a checkpoint
 
 With a checkpointer configured, branch a new run from any persisted step of
@@ -351,7 +361,9 @@ Matcher vocabulary in [`docs/adr/0002-eval-harness.md`](docs/adr/0002-eval-harne
 
 `gakudan` emits `:telemetry` events at every run, turn, LLM request, tool
 call, and router decision boundary. `[gakudan, llm, request, stop]` carries
-`tokens_in` and `tokens_out`, so per-team cost telemetry comes for free.
+`tokens_in` (uncached input on the Anthropic, Vertex and OpenAI backends;
+Gemini's includes cached input), `tokens_cache_read`, `tokens_cache_write` and
+`tokens_out`, so per-team cost telemetry comes for free.
 
 ```erlang
 telemetry:attach(my_handler, [gakudan, llm, request, stop], fun(_, M, Meta, _) ->

@@ -7,6 +7,7 @@
     run_emits_start_and_stop/1,
     turn_emits_start_and_stop/1,
     llm_request_span_emits_tokens/1,
+    llm_request_span_emits_cache_tokens/1,
     router_decide_span_emits/1,
     tool_run_span_emits/1
 ]).
@@ -17,6 +18,7 @@ all() ->
         run_emits_start_and_stop,
         turn_emits_start_and_stop,
         llm_request_span_emits_tokens,
+        llm_request_span_emits_cache_tokens,
         router_decide_span_emits,
         tool_run_span_emits
     ].
@@ -111,6 +113,29 @@ llm_request_span_emits_tokens(_Config) ->
     ?assertMatch(#{duration := _, tokens_in := 0, tokens_out := 0}, StopMeasurements),
     ?assertEqual(ok, maps:get(outcome, StopMeta)),
 
+    ok = gakudan:stop(RunId),
+    gen_server:stop(Script).
+
+llm_request_span_emits_cache_tokens(_Config) ->
+    {ok, Script} = gakudan_llm_stub_script:start_link([{text, ~"hi"}]),
+    Usage = #{
+        input_tokens => 10,
+        output_tokens => 5,
+        cache_read_input_tokens => 90,
+        cache_creation_input_tokens => 20
+    },
+    {ok, _Sup, RunId} = gakudan:start_run(#{
+        agents => [agent_a_mod, agent_b_mod],
+        router => {gakudan_router_round_robin, #{}},
+        llm => {gakudan_llm_stub, #{script_owner => Script, usage => Usage}},
+        max_turns => 4
+    }),
+    ok = gakudan:send(RunId, ~"go"),
+    {ok, _} = gakudan:await(RunId, 5000),
+    {ok, M, _} = receive_event([gakudan, llm, request, stop], 1000),
+    ?assertMatch(
+        #{tokens_in := 10, tokens_out := 5, tokens_cache_read := 90, tokens_cache_write := 20}, M
+    ),
     ok = gakudan:stop(RunId),
     gen_server:stop(Script).
 
