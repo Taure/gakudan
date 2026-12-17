@@ -14,7 +14,7 @@ results to the messages and resends all of them on the next call. A turn of N
 tool calls therefore sends every earlier tool output again on every call, so
 its input grows with roughly N squared.
 
-A coding agent in agent_lab ran 156 calls in one run. Its new input was about
+A coding agent ran 156 calls in one run. Its new input was about
 400,000 tokens, but the resent history, billed as cached input, was an estimated
 five million tokens and about 70% of the run's cost. Prompt caching made each
 resend cheaper but did not stop it, and the `tokens_in` measurement, which
