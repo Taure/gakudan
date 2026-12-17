@@ -42,9 +42,10 @@ says so. Default: 10.
 
 -doc """
 Optional cap on how much earlier tool output one turn keeps resending. Once the
-turn's messages pass `max_tokens` (estimated), the output of every tool result
-but those in the last `keep` tool-result messages is replaced by a one-line
-stub. Default: no cap. See `m:gakudan_tool_results`.
+tool output still in full passes `max_tokens` (estimated from its size), the
+output of every tool result but those in the last `keep` tool-result messages
+(at least 1) is replaced by a one-line stub. Default: no cap. See
+`m:gakudan_tool_results`.
 """.
 -callback tool_result_budget() -> gakudan_tool_results:budget().
 
@@ -119,7 +120,7 @@ tool_result_budget(Mod) ->
     end.
 
 budget(_Mod, #{max_tokens := Max, keep := Keep} = Budget) when
-    is_integer(Max), Max > 0, is_integer(Keep), Keep >= 0, map_size(Budget) =:= 2
+    is_integer(Max), Max > 0, is_integer(Keep), Keep > 0, map_size(Budget) =:= 2
 ->
     Budget;
 budget(Mod, Other) ->

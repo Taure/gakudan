@@ -23,18 +23,27 @@ counts only uncached input, hid it.
 ## Decision
 
 - **An optional agent callback, `tool_result_budget/0`**, returning
-  `#{max_tokens := pos_integer(), keep := non_neg_integer()}`. Without it a turn
-  behaves exactly as before.
-- **When a turn's messages pass `max_tokens`**, estimated from byte size as in
-  `gakudan_context_trim`, the content of every tool result except those in the
-  last `keep` tool-result messages is replaced by a one-line stub naming its
-  size. The tool call and the result block stay, so tool-call and tool-result
-  pairing is intact and the model can call the tool again.
+  `#{max_tokens := pos_integer(), keep := pos_integer()}`. Without it a turn
+  behaves exactly as before. `keep` is at least 1, and the newest tool-result
+  message is never elided, so the model always sees what a tool just returned.
+- **When the tool output still in full passes `max_tokens`**, estimated from
+  its size, the content of every tool result except those in the last `keep`
+  tool-result messages is replaced by a one-line stub naming its size. The tool
+  call and the result block stay, so tool-call and tool-result pairing is
+  intact.
+- **The stub is neutral:** "[elided: N bytes of earlier tool output omitted]".
+  It does not tell the model to call the tool again, because a tool with side
+  effects (sending, creating, paying) would repeat them. A stub is recognised
+  only by its exact shape, so tool output that starts like one is still
+  elided.
 - **Only tool-result content changes.** Assistant turns go back verbatim, as
   before, because models that think reject an edited thinking block.
-- **Elision is in batches.** It runs only when the budget is passed, and a stub
-  is never rewritten, so the start of the conversation changes rarely and a
-  provider's prompt cache still covers it between batches.
+- **Elision is in batches.** Only tool output still in full counts towards the
+  budget, so after a batch the count drops to the newest `keep` results and
+  grows again from there. Assistant turns, which are never elided, cannot keep
+  the turn over budget and force a stub on every call. A stub is never
+  rewritten, so the start of the conversation changes only at a batch and a
+  provider's prompt cache covers it in between.
 - **The stub replaces stored messages**, not only what is sent, so the next call
   starts from the same prefix and a resumed turn replays the same messages.
 - **`[gakudan, llm, request, stop]` gains `tokens_cache_read` and
@@ -44,8 +53,11 @@ counts only uncached input, hid it.
 ## Consequences
 
 - A long tool loop costs roughly linear, not quadratic, in its number of calls.
-- The model loses the text of old tool output. It must call the tool again to
-  see it, which costs one call. The agent chooses `max_tokens` and `keep` to
-  trade that against resending.
-- The estimate is bytes over four, like ADR 0019's: approximate, which is
-  enough for a budget that only decides when to elide.
+- The model loses the text of old tool output. A read-only tool can be called
+  again to see it, at the cost of a call. The agent chooses `max_tokens` and
+  `keep` to trade that against resending.
+- The estimate is bytes over four, computed from sizes, not formatted text, so
+  it stays cheap on every call. It is approximate, which is enough for a budget
+  that only decides when to elide.
+- On Anthropic, gakudan marks only the system prompt and tools for caching, so
+  the history is not cached at all there, and elision saves full input price.

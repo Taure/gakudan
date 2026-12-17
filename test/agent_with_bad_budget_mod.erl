@@ -9,4 +9,4 @@ id() -> bad_budget_agent.
 system_prompt() -> ~"".
 tools() -> [].
 model() -> ~"stub".
-tool_result_budget() -> #{max_tokens => 0, keep => 1}.
+tool_result_budget() -> #{max_tokens => 1000, keep => 0}.
