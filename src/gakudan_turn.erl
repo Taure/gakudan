@@ -278,15 +278,17 @@ decision_type(allow) -> guardrail_allow;
 decision_type(transform) -> guardrail_transform.
 
 audit_guardrail(Ctx, Stage, Type, Mod, Extra) ->
+    Detail = maps:merge(#{guardrail => Mod, stage => Stage}, Extra),
+    gakudan_audit:record(maps:get(audit, Ctx, undefined), audit_event(Ctx, Type, Detail)).
+
+audit_event(Ctx, Type, Detail) ->
     Base = #{
         run_id => maps:get(run_id, Ctx),
         agent_id => maps:get(agent_id, Ctx),
         turn => maps:get(turn, Ctx),
         actor => maps:get(actor, Ctx, #{})
     },
-    Detail = maps:merge(#{guardrail => Mod, stage => Stage}, Extra),
-    Event = gakudan_audit:event(Type, Base, Detail),
-    gakudan_audit:record(maps:get(audit, Ctx, undefined), Event).
+    gakudan_audit:event(Type, Base, Detail).
 
 append_block(Ctx, Stage, {Mod, Reason}) ->
     #{run_id := RunId, agent_id := AgentId, turn := Turn, bb := BB} = Ctx,
@@ -423,15 +425,15 @@ stream_with_telemetry(RunId, AgentId, Turn, LMod, Model, Req, LOpts, Stream) ->
             telemetry:execute(
                 [gakudan, llm, stream, complete],
                 #{events => EventCount},
-                StartMeta#{request_id => Ref, outcome => stream_outcome(Result)}
+                StartMeta#{request_id => Ref, outcome => outcome(Result)}
             )
     after 1000 ->
         ok
     end,
     Result.
 
-stream_outcome({ok, _}) -> ok;
-stream_outcome({error, _}) -> error.
+outcome({ok, _}) -> ok;
+outcome({error, _}) -> error.
 
 collect_events(Parent, Ref, RunId, AgentId, Stream) ->
     collect_events_loop(Parent, Ref, RunId, AgentId, Stream, 0).
@@ -561,7 +563,11 @@ run_tools_parallel(Ctx, Iter, NameMap, ToolUses) ->
      || {I, ToolUse} <- Indexed
     ]),
     Gathered = gather_tool_workers(Workers, #{}),
-    [maps:get(I, Gathered) || {I, _} <- Indexed].
+    Blocks = [maps:get(I, Gathered) || {I, _} <- Indexed],
+    case [Failure || {audit_write_failed, Failure} <- Blocks] of
+        [Failure | _] -> error(Failure);
+        [] -> Blocks
+    end.
 
 gather_tool_workers(Workers, Acc) when map_size(Workers) =:= 0 ->
     Acc;
@@ -573,14 +579,17 @@ gather_tool_workers(Workers, Acc) ->
             gather_tool_workers(maps:remove(Pid, Workers), Acc#{I => Block});
         {'DOWN', _MonRef, process, Pid, Reason} when is_map_key(Pid, Workers) ->
             #{index := I, tool_use := #{id := Id}} = maps:get(Pid, Workers),
-            Block = #{
-                type => tool_result,
-                tool_use_id => Id,
-                is_error => true,
-                content => iolist_to_binary(io_lib:format("tool worker crashed: ~p", [Reason]))
-            },
-            gather_tool_workers(maps:remove(Pid, Workers), Acc#{I => Block})
+            gather_tool_workers(maps:remove(Pid, Workers), Acc#{I => crashed(Id, Reason)})
     end.
+
+%% A fail_closed audit write fails the turn after every worker is gathered,
+%% as it does for a single inline call. Any other crash reason is logged and
+%% never sent to the model.
+crashed(_Id, {{audit_write_failed, _, _, _} = Failure, _Stack}) ->
+    {audit_write_failed, Failure};
+crashed(Id, Reason) ->
+    ?LOG_ERROR(#{msg => "tool worker crashed", tool_use_id => Id, reason => Reason}),
+    #{type => tool_result, tool_use_id => Id, is_error => true, content => ~"tool worker crashed"}.
 
 run_tool_block(Ctx, Iter, NameMap, #{id := Id, name := Name, input := Input}) ->
     case maps:find(Name, NameMap) of
@@ -605,16 +614,18 @@ run_one_tool(Ctx, Iter, ToolUseId, Name, #{run := RunFun, idempotent := Idempote
         turn := Turn,
         checkpointer := Checkpointer
     } = Ctx,
+    Call = #{tool => Name, tool_use_id => ToolUseId, iteration => Iter},
     case cacheable(Checkpointer, Idempotent) of
         false ->
-            run_tool_with_telemetry(RunId, AgentId, Turn, Name, RunFun, Input);
+            run_audited(Ctx, Call, RunFun, Input);
         true ->
             ToolStepId = tool_step_id(RunId, Turn, AgentId, Iter, ToolUseId),
             case gakudan_checkpointer:load_tool_result(Checkpointer, RunId, ToolStepId) of
                 {ok, #{output := Cached}} ->
+                    audit_tool(Ctx, tool_replayed, Call),
                     {ok, Cached};
                 {error, not_found} ->
-                    case run_tool_with_telemetry(RunId, AgentId, Turn, Name, RunFun, Input) of
+                    case run_audited(Ctx, Call, RunFun, Input) of
                         {ok, Output} = Ok ->
                             persist_tool_result(
                                 Checkpointer, RunId, ToolStepId, AgentId, Turn, Name, Output
@@ -667,6 +678,27 @@ persist_tool_result(Checkpointer, RunId, ToolStepId, AgentId, Turn, Name, Output
     },
     _ = gakudan_checkpointer:save_tool_result(Checkpointer, Record),
     ok.
+
+%% ADR 0031: strict before the tool runs, best-effort after.
+run_audited(Ctx, #{tool := Name} = Call, RunFun, Input) ->
+    #{run_id := RunId, agent_id := AgentId, turn := Turn} = Ctx,
+    audit_tool(Ctx, tool_started, Call),
+    Started = erlang:monotonic_time(millisecond),
+    Result = run_tool_with_telemetry(RunId, AgentId, Turn, Name, RunFun, Input),
+    Finished = Call#{
+        outcome => outcome(Result),
+        duration_ms => erlang:monotonic_time(millisecond) - Started
+    },
+    audit_tool_best_effort(Ctx, tool_finished, Finished),
+    Result.
+
+audit_tool(Ctx, Type, Detail) ->
+    gakudan_audit:record(maps:get(audit, Ctx, undefined), audit_event(Ctx, Type, Detail)).
+
+audit_tool_best_effort(Ctx, Type, Detail) ->
+    gakudan_audit:record_best_effort(
+        maps:get(audit, Ctx, undefined), audit_event(Ctx, Type, Detail)
+    ).
 
 run_tool_with_telemetry(RunId, AgentId, Turn, Name, RunFun, Input) ->
     StartMeta = #{run_id => RunId, agent_id => AgentId, turn => Turn, tool => Name},

@@ -30,6 +30,8 @@ init(_) ->
 
 record(State, Event) ->
     Type = maps:get(type, Event),
+    lists:member(Type, maps:get(raise_types, State, [])) andalso
+        exit({timeout, {gen_server, call, [audit_sink, Type]}}),
     case maps:get(fail, State, false) orelse lists:member(Type, maps:get(fail_types, State, [])) of
         true ->
             {error, induced_failure};
