@@ -25,11 +25,16 @@ and gakudan uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
-- **Tool-use ids from a model backend are bounded.** The Anthropic backend
-  passed the `tool_use` id through unchecked, so a gateway behind `base_url`
-  could send a number, a list or a megabyte string; it reaches the audit
-  trail and the checkpoint key. Anthropic and OpenAI now replace any id that
-  is not a binary of 1 to 256 bytes with a generated one.
+- **Tool-use ids from a model backend are checked.** The Anthropic backend
+  (and Claude on Vertex, which shares its parser) passed the `tool_use` id
+  through unchecked, so a gateway behind `base_url` could send a number, a
+  list, a megabyte string or no id at all; it reaches the audit trail, the
+  checkpointed response and every request back to the model, and a
+  non-binary id crashed the checkpoint key. Anthropic and OpenAI now keep an
+  id only if it is 1 to 256 bytes of letters, digits and `_ - . :`, and
+  otherwise use a random one (`gakudan_llm:tool_use_id/2`). A tool name the
+  agent does not have is echoed back to the model only if it is a short
+  string.
 
 - **Outbound HTTP no longer lets the upstream steer the client** (#84). Every
   request goes through `gakudan_http`:

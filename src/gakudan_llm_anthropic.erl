@@ -85,7 +85,6 @@ Set `family => claude5 | legacy` in `Opts` when the model id does not say
 -define(DEFAULT_TIMEOUT, 60_000).
 -define(CLAUDE5_TIMEOUT, 600_000).
 -define(MAX_WARNED_BLOCK_TYPES, 16).
--define(MAX_TOOL_USE_ID, 256).
 -define(STRUCTURED_OUTPUT_TOOL, ~"structured_output").
 
 complete(Req, Opts) ->
@@ -415,8 +414,8 @@ stop_reason_to_atom(_Other) -> unknown.
 
 parse_block(#{~"type" := ~"text", ~"text" := T}) ->
     #{type => text, text => T};
-parse_block(#{~"type" := ~"tool_use", ~"id" := Id, ~"name" := Name, ~"input" := Input}) ->
-    #{type => tool_use, id => tool_use_id(Id), name => Name, input => Input};
+parse_block(#{~"type" := ~"tool_use", ~"name" := Name, ~"input" := Input} = Block) ->
+    #{type => tool_use, id => tool_use_id(Block), name => Name, input => Input};
 parse_block(#{~"type" := ~"thinking", ~"thinking" := T, ~"signature" := S}) ->
     #{type => thinking, thinking => T, signature => S};
 parse_block(#{~"type" := ~"redacted_thinking", ~"data" := D}) ->
@@ -424,13 +423,8 @@ parse_block(#{~"type" := ~"redacted_thinking", ~"data" := D}) ->
 parse_block(Other) ->
     unknown_block(Other).
 
-%% A gateway behind base_url can send any JSON as the id. It goes into the
-%% audit trail and the checkpoint key, so anything but a short binary is
-%% replaced; the replacement is used consistently in the replayed turn.
-tool_use_id(Id) when is_binary(Id), byte_size(Id) > 0, byte_size(Id) =< ?MAX_TOOL_USE_ID ->
-    Id;
-tool_use_id(_) ->
-    iolist_to_binary([~"ant_tu_", integer_to_binary(erlang:unique_integer([positive]))]).
+tool_use_id(Block) ->
+    gakudan_llm:tool_use_id(maps:get(~"id", Block, undefined), ~"ant_tu_").
 
 %% Kept as received so the turn can be replayed; warned once per type and
 %% calling process, for a bounded number of types.
@@ -615,8 +609,8 @@ apply_anthropic_event(
         case Block of
             #{~"type" := ~"text"} ->
                 #{type => text, text => <<>>};
-            #{~"type" := ~"tool_use", ~"id" := Id, ~"name" := Name} ->
-                #{type => tool_use, id => tool_use_id(Id), name => Name, partial_json => <<>>};
+            #{~"type" := ~"tool_use", ~"name" := Name} ->
+                #{type => tool_use, id => tool_use_id(Block), name => Name, partial_json => <<>>};
             #{~"type" := ~"thinking"} ->
                 #{
                     type => thinking,

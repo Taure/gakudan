@@ -6,7 +6,10 @@ anthropic_kept_test() ->
 
 anthropic_bad_ids_replaced_test() ->
     Long = binary:copy(~"a", 257),
-    [?assertMatch(<<"ant_tu_", _/binary>>, anthropic(Id)) || Id <- [~"", Long, 42, null, [~"x"]]].
+    [
+        ?assertMatch(<<"ant_tu_", _/binary>>, anthropic(Id))
+     || Id <- [~"", Long, 42, null, [~"x"], ~"a b", <<"x\n">>, missing]
+    ].
 
 anthropic_length_bounds_kept_test() ->
     Max = binary:copy(~"a", 256),
@@ -17,7 +20,7 @@ anthropic_stream_test() ->
     Start = #{
         ~"type" => ~"content_block_start",
         ~"index" => 0,
-        ~"content_block" => #{~"type" => ~"tool_use", ~"id" => 42, ~"name" => ~"echo"}
+        ~"content_block" => #{~"type" => ~"tool_use", ~"name" => ~"echo"}
     },
     Acc = gakudan_llm_anthropic:apply_anthropic_event(
         Start, gakudan_llm_anthropic:fresh_stream_acc()
@@ -30,7 +33,20 @@ openai_kept_test() ->
 
 openai_bad_ids_replaced_test() ->
     Long = binary:copy(~"a", 257),
-    [?assertMatch(<<"oai_tu_", _/binary>>, openai(Id)) || Id <- [~"", Long, 42]].
+    [
+        ?assertMatch(<<"oai_tu_", _/binary>>, openai(Id))
+     || Id <- [~"", Long, 42, ~"a b", missing]
+    ].
+
+replacements_are_random_test() ->
+    ?assertNotEqual(anthropic(42), anthropic(42)),
+    ?assertMatch(<<"ant_tu_", Hex:24/binary>> when is_binary(Hex), anthropic(42)).
+
+typical_ids_kept_test() ->
+    [
+        ?assertEqual(Id, anthropic(Id))
+     || Id <- [~"toolu_01A09q90qw90lq917835lq9", ~"call_9", ~"chatcmpl-tool-1", ~"a.b:c"]
+    ].
 
 openai_length_bounds_kept_test() ->
     Max = binary:copy(~"a", 256),
@@ -38,21 +54,20 @@ openai_length_bounds_kept_test() ->
     ?assertEqual(~"a", openai(~"a")).
 
 anthropic(Id) ->
-    Body = json:encode(#{
-        ~"stop_reason" => ~"tool_use",
-        ~"content" => [
-            #{~"type" => ~"tool_use", ~"id" => Id, ~"name" => ~"echo", ~"input" => #{}}
-        ]
-    }),
+    Block = with_id(#{~"type" => ~"tool_use", ~"name" => ~"echo", ~"input" => #{}}, Id),
+    Body = json:encode(#{~"stop_reason" => ~"tool_use", ~"content" => [Block]}),
     {ok, #{content := [#{id := Out}]}} =
         gakudan_llm_anthropic:parse_response(iolist_to_binary(Body)),
     Out.
 
 openai(Id) ->
-    Call = #{~"id" => Id, ~"function" => #{~"name" => ~"echo", ~"arguments" => ~"{}"}},
+    Call = with_id(#{~"function" => #{~"name" => ~"echo", ~"arguments" => ~"{}"}}, Id),
     Message = #{~"content" => null, ~"tool_calls" => [Call]},
     Body = json:encode(#{
         ~"choices" => [#{~"index" => 0, ~"message" => Message, ~"finish_reason" => ~"tool_calls"}]
     }),
     {ok, #{content := [#{id := Out}]}} = gakudan_llm_openai:parse_response(iolist_to_binary(Body)),
     Out.
+
+with_id(Block, missing) -> Block;
+with_id(Block, Id) -> Block#{~"id" => Id}.
