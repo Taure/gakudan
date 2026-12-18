@@ -3,9 +3,10 @@
 Audit behaviour and the chain that records must-not-lose events.
 
 Unlike the telemetry surface (ADR 0001), which is best-effort, an audit
-sink is called synchronously before the action proceeds, so a regulated
-operator has a durable record of who started a run, which policy
-decisions fired, and when a human intervened. See [ADR 0012](docs/adr/0012-audit-logging.md).
+sink is called synchronously, so a regulated operator has a durable record
+of who started a run, which tools ran, which policy decisions fired, and
+when a human intervened. See [ADR 0012](docs/adr/0012-audit-logging.md) and
+[ADR 0031](docs/adr/0031-tool-calls-in-audit.md).
 
 A sink is configured per run or as an app-env default, exactly like the
 checkpointer:
@@ -27,7 +28,7 @@ sink are yours, this module is only the seam.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([init/1, record/2, event/3]).
+-export([init/1, record/2, record_best_effort/2, event/3]).
 
 -export_type([handle/0, on_error/0, event/0, event_type/0, spec/0]).
 
@@ -42,7 +43,10 @@ sink are yours, this module is only the seam.
     | run_resumed
     | guardrail_allow
     | guardrail_block
-    | guardrail_transform.
+    | guardrail_transform
+    | tool_started
+    | tool_finished
+    | tool_replayed.
 
 -type event() :: #{
     type := event_type(),
@@ -62,7 +66,10 @@ sink is configured.
 """.
 -callback init(Opts :: map()) -> {ok, State :: term()} | {error, term()}.
 
--doc "Persist a single audit event. Called synchronously, before the action proceeds.".
+-doc """
+Persist a single audit event. Called synchronously: before the action for
+most events, after it for `tool_finished` and `run_stopped`.
+""".
 -callback record(State :: term(), event()) -> ok | {error, term()}.
 
 -doc """
@@ -109,6 +116,31 @@ record(#{mod := Mod, state := State, on_error := OnError}, Event) ->
             ok;
         {error, Reason} ->
             handle_error(OnError, Mod, Event, Reason)
+    end.
+
+-doc """
+Record an event with the `log` policy whatever the handle says, and never
+raise, even when the sink itself raises. For events that fire after the
+action already happened, where failing would only discard the record of
+something that cannot be undone.
+""".
+-spec record_best_effort(handle(), event()) -> ok.
+record_best_effort(undefined, _Event) ->
+    ok;
+record_best_effort(#{mod := Mod} = Handle, Event) ->
+    try
+        record(Handle#{on_error => log}, Event)
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(#{
+                msg => "audit sink raised on a best-effort event",
+                sink => Mod,
+                event_type => maps:get(type, Event),
+                run_id => maps:get(run_id, Event),
+                class => Class,
+                reason => Reason
+            }),
+            ok
     end.
 
 handle_error(log, Mod, Event, Reason) ->

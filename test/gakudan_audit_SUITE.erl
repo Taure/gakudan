@@ -9,7 +9,11 @@
     guardrail_transform_recorded/1,
     guardrail_block_recorded/1,
     fail_closed_fails_turn/1,
-    log_policy_continues/1
+    log_policy_continues/1,
+    tool_call_recorded/1,
+    tool_error_recorded/1,
+    tool_fail_closed_skips_tool/1,
+    tool_finished_best_effort/1
 ]).
 
 all() ->
@@ -20,7 +24,11 @@ all() ->
         guardrail_transform_recorded,
         guardrail_block_recorded,
         fail_closed_fails_turn,
-        log_policy_continues
+        log_policy_continues,
+        tool_call_recorded,
+        tool_error_recorded,
+        tool_fail_closed_skips_tool,
+        tool_finished_best_effort
     ].
 
 init_per_suite(Config) ->
@@ -127,6 +135,83 @@ log_policy_continues(Config) ->
     [] = gakudan_audit_ets:events(Sink, RunId),
     ok = gakudan:stop(RunId),
     gen_server:stop(Script).
+
+tool_call_recorded(Config) ->
+    Sink = sink(Config),
+    Actor = #{id => ~"u_1", tenant => ~"team_payments"},
+    {Script, RunId} = start_tool(Sink, Actor, #{~"msg" => ~"secret input"}),
+    Events = gakudan_audit_ets:events(Sink, RunId),
+    [run_started, tool_started, tool_finished] =
+        [T || T <- types_of(Events), lists:member(T, [run_started, tool_started, tool_finished])],
+    #{detail := Started} = Start = find_event(Sink, RunId, tool_started),
+    #{detail := Finished} = find_event(Sink, RunId, tool_finished),
+    #{actor := Actor, agent_id := agent_t, turn := 1} = Start,
+    #{tool := ~"echo_tool", tool_use_id := UseId, iteration := 0} = Started,
+    [iteration, tool, tool_use_id] = lists:sort(maps:keys(Started)),
+    #{tool_use_id := UseId, outcome := ok, duration_ms := Ms} = Finished,
+    true = is_integer(Ms) andalso Ms >= 0,
+    nomatch = binary:match(term_to_binary(Events), ~"secret input"),
+    ok = gakudan:stop(RunId),
+    gen_server:stop(Script).
+
+tool_error_recorded(Config) ->
+    Sink = sink(Config),
+    {Script, RunId} = start_tool(Sink, #{}, #{}),
+    #{detail := #{outcome := error}} = find_event(Sink, RunId, tool_finished),
+    ok = gakudan:stop(RunId),
+    gen_server:stop(Script).
+
+tool_fail_closed_skips_tool(Config) ->
+    Sink = (sink(Config))#{on_error => fail_closed, fail_types => [tool_started]},
+    ok = counter_tool_mod:reset(),
+    {Script, RunId, _Entries} = start_counter(Sink),
+    0 = counter_tool_mod:count(),
+    [] = [E || E <- gakudan_audit_ets:events(Sink, RunId), maps:get(type, E) =:= tool_finished],
+    ok = gakudan:stop(RunId),
+    gen_server:stop(Script).
+
+tool_finished_best_effort(Config) ->
+    Sink = (sink(Config))#{on_error => fail_closed, fail_types => [tool_finished]},
+    ok = counter_tool_mod:reset(),
+    {Script, RunId, Entries} = start_counter(Sink),
+    1 = counter_tool_mod:count(),
+    true = lists:member(~"done", agent_texts(Entries)),
+    _ = find_event(Sink, RunId, tool_started),
+    ok = gakudan:stop(RunId),
+    gen_server:stop(Script).
+
+start_tool(Sink, Actor, Input) ->
+    {ok, Script} = gakudan_llm_stub_script:start_link([
+        {tool_use, ~"echo_tool", Input},
+        {text, ~"done"}
+    ]),
+    {ok, _Sup, RunId} = gakudan:start_run(#{
+        agents => [agent_with_tool_mod],
+        router => {gakudan_router_round_robin, #{}},
+        llm => {gakudan_llm_stub, #{script_owner => Script}},
+        max_turns => 1,
+        actor => Actor,
+        audit => {gakudan_audit_ets, Sink}
+    }),
+    ok = gakudan:send(RunId, ~"go"),
+    {ok, _} = gakudan:await(RunId, 5000),
+    {Script, RunId}.
+
+start_counter(Sink) ->
+    {ok, Script} = gakudan_llm_stub_script:start_link([
+        {tool_use, ~"counter_tool", #{}},
+        {text, ~"done"}
+    ]),
+    {ok, _Sup, RunId} = gakudan:start_run(#{
+        agents => [agent_with_counter_mod],
+        router => {gakudan_router_round_robin, #{}},
+        llm => {gakudan_llm_stub, #{script_owner => Script}},
+        max_turns => 1,
+        audit => {gakudan_audit_ets, Sink}
+    }),
+    ok = gakudan:send(RunId, ~"go"),
+    {ok, Entries} = gakudan:await(RunId, 5000),
+    {Script, RunId, Entries}.
 
 start_basic(Sink, Actor) ->
     {ok, Script} = gakudan_llm_stub_script:start_link([{text, ~"hello"}]),

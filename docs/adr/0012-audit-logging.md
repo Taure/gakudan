@@ -6,7 +6,8 @@ Date: 2026-05-26
 
 Accepted (v0.5). The integrity design of the default sink is amended by
 [ADR 0025](0025-keyed-audit-chain.md): the chain is keyed, ordered by a
-per-run sequence, and verified without decoding.
+per-run sequence, and verified without decoding. Tool calls are added to the
+covered events by [ADR 0031](0031-tool-calls-in-audit.md).
 
 ## Context
 
