@@ -69,12 +69,14 @@ unknown_tool_is_error_block_test() ->
 
 unknown_tool_name_bounded_test() ->
     Long = binary:copy(~"x", 65),
+    Max = binary:copy(~"y", 64),
     Blocks = gakudan_turn:run_tools(ctx(), 0, resolved(), [
         #{type => tool_use, id => ~"a", name => ~"nope", input => #{}},
+        #{type => tool_use, id => ~"m", name => Max, input => #{}},
         #{type => tool_use, id => ~"b", name => 42, input => #{}},
         #{type => tool_use, id => ~"c", name => Long, input => #{}}
     ]),
     ?assertEqual(
-        [~"unknown tool: nope", ~"unknown tool", ~"unknown tool"],
+        [~"unknown tool: nope", <<"unknown tool: ", Max/binary>>, ~"unknown tool", ~"unknown tool"],
         [C || #{content := C} <- Blocks]
     ).
