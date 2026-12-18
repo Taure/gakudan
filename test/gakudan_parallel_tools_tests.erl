@@ -6,7 +6,8 @@ ctx() ->
         run_id => ~"r",
         agent_id => a,
         turn => 1,
-        checkpointer => undefined
+        checkpointer => undefined,
+        max_tool_calls => 16
     }.
 
 resolved() ->

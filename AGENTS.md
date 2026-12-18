@@ -122,7 +122,8 @@ backends/routers, never as warps to core. Per-request generation options
 `request_options/0` callback; structured output is validated and exposed on
 the blackboard under `structured_output`. A `context` transform compacts the
 transcript before each LLM call. Tool calls within a turn run in parallel on
-monitored workers, preserving block order. `start_run/1` accepts
+monitored workers, preserving block order; at most `max_tool_calls/0`
+(default 16) per response, the rest get an error result. `start_run/1` accepts
 `fork_from => {RunId, StepId}` to branch from a checkpoint.
 
 ## Persistence + audit backends

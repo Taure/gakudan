@@ -511,7 +511,8 @@ collect_text(Content) ->
 %% more run concurrently on monitored workers and are gathered back in the
 %% original block order, so result ordering is independent of completion
 %% order. Each worker is monitored, so a crashing tool surfaces as an error
-%% block rather than taking down the turn. See ADR 0020.
+%% block rather than taking down the turn. See ADR 0020. Calls past
+%% max_tool_calls get an error result and do not run (ADR 0032).
 run_tools(Ctx, Iter, ResolvedTools, ToolUses) ->
     NameMap = maps:from_list([
         {maps:get(name, maps:get(spec, R)), R}
@@ -528,7 +529,7 @@ run_tools(Ctx, Iter, ResolvedTools, ToolUses) ->
 
 cap(#{max_tool_calls := Max}, ToolUses) when length(ToolUses) > Max ->
     lists:split(Max, ToolUses);
-cap(_Ctx, ToolUses) ->
+cap(#{max_tool_calls := _}, ToolUses) ->
     {ToolUses, []}.
 
 refuse(_Ctx, []) ->

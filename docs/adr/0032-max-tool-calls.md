@@ -10,7 +10,7 @@ Accepted
 
 ADR 0020 runs every `tool_use` block of one model response in parallel, with
 no limit on how many. The model decides the count, so a prompt injection can
-too. Each call costs a process and, with an audit sink configured, two
+too. Each call in a multi-call response costs a process and, with an audit sink configured, two
 synchronous audit writes (ADR 0031). With `gakudan_audit_kura` those writes
 queue on one row lock and hold connections from the host's pool: measured on
 Postgres 16 with a pool of 5, 500 calls in one response held the burst for
