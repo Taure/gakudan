@@ -540,9 +540,11 @@ reports as `{unverifiable, Ids}`, never on one it reports as tampered. A run
 that already wrote keyed rows can only be checked with that `legacy => allow`
 call, which reports its old rows as `{unverifiable, Ids}`. See `m:gakudan_audit_kura` and
 [ADR 0025](docs/adr/0025-keyed-audit-chain.md). Events covered:
-`run_started`, `run_resumed`, `run_interrupted`, `run_stopped`, and every
+`run_started`, `run_resumed`, `run_interrupted`, `run_stopped`, every
 guardrail decision (`guardrail_allow` / `guardrail_transform` /
-`guardrail_block`). `on_error` is `log` (warn and continue) or
+`guardrail_block`), and every tool call (`tool_started` before it runs,
+`tool_finished` with its outcome, `tool_replayed` when a cached result is
+used instead; [ADR 0031](docs/adr/0031-tool-calls-in-audit.md)). `on_error` is `log` (warn and continue) or
 `fail_closed` (halt rather than lose a record). With no sink configured
 audit is a no-op. The default sink uses the same kura backend as the
 checkpointer, so it needs `kura_postgres` / `kura_sqlite` too (see

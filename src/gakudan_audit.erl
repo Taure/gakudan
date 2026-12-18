@@ -4,7 +4,7 @@ Audit behaviour and the chain that records must-not-lose events.
 
 Unlike the telemetry surface (ADR 0001), which is best-effort, an audit
 sink is called synchronously before the action proceeds, so a regulated
-operator has a durable record of who started a run, which policy
+operator has a durable record of who started a run, which tools ran, which policy
 decisions fired, and when a human intervened. See [ADR 0012](docs/adr/0012-audit-logging.md).
 
 A sink is configured per run or as an app-env default, exactly like the
@@ -27,7 +27,7 @@ sink are yours, this module is only the seam.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([init/1, record/2, event/3]).
+-export([init/1, record/2, record_best_effort/2, event/3]).
 
 -export_type([handle/0, on_error/0, event/0, event_type/0, spec/0]).
 
@@ -42,7 +42,10 @@ sink are yours, this module is only the seam.
     | run_resumed
     | guardrail_allow
     | guardrail_block
-    | guardrail_transform.
+    | guardrail_transform
+    | tool_started
+    | tool_finished
+    | tool_replayed.
 
 -type event() :: #{
     type := event_type(),
@@ -110,6 +113,17 @@ record(#{mod := Mod, state := State, on_error := OnError}, Event) ->
         {error, Reason} ->
             handle_error(OnError, Mod, Event, Reason)
     end.
+
+-doc """
+Record an event with the `log` policy whatever the handle says. For events
+that fire after the action already happened, where failing closed would
+only discard the record of something that cannot be undone.
+""".
+-spec record_best_effort(handle(), event()) -> ok.
+record_best_effort(undefined, Event) ->
+    record(undefined, Event);
+record_best_effort(Handle, Event) ->
+    record(Handle#{on_error => log}, Event).
 
 handle_error(log, Mod, Event, Reason) ->
     ?LOG_WARNING(#{

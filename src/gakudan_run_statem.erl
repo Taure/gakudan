@@ -689,20 +689,15 @@ init_context(Config) ->
     end.
 
 emit_audit(Data, Type, Detail) ->
-    emit_audit(Data, Type, Detail, Data#data.audit).
+    gakudan_audit:record(Data#data.audit, audit_event(Data, Type, Detail)).
 
 %% terminate has no action left to gate, so the stop event is always
 %% best-effort: a fail_closed sink must never turn a clean stop into a crash.
 emit_audit_best_effort(Data, Type, Detail) ->
-    emit_audit(Data, Type, Detail, force_log(Data#data.audit)).
+    gakudan_audit:record_best_effort(Data#data.audit, audit_event(Data, Type, Detail)).
 
-emit_audit(Data, Type, Detail, Audit) ->
-    Base = #{run_id => Data#data.run_id, actor => Data#data.actor},
-    Event = gakudan_audit:event(Type, Base, Detail),
-    gakudan_audit:record(Audit, Event).
-
-force_log(undefined) -> undefined;
-force_log(Audit) -> Audit#{on_error => log}.
+audit_event(Data, Type, Detail) ->
+    gakudan_audit:event(Type, #{run_id => Data#data.run_id, actor => Data#data.actor}, Detail).
 
 resume_detail(Payload) when is_binary(Payload) ->
     #{mode => human, payload_bytes => byte_size(Payload)};
