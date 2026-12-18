@@ -34,7 +34,15 @@ checkpoint without copying any content.
 
 **Failure policy.** `tool_started` follows the sink's `on_error`. Under
 `fail_closed` a failed write raises before the tool runs, so no tool runs
-unrecorded; the turn or the worker fails exactly as for a guardrail event.
+unrecorded, and the turn fails as for a guardrail event. When tools run in
+parallel, each worker whose write fails stops before its tool; the turn
+gathers every worker and then fails, so one tool call or several behave
+the same. A worker that crashes for any other reason is logged, and the
+model gets a fixed "tool worker crashed" result, never the crash reason.
+
+`tool_replayed` also follows `on_error`: the replay is the action it gates,
+so under `fail_closed` a failed write fails the resumed turn even though no
+tool runs.
 `tool_finished` is always best-effort, like `run_stopped`: the side effect
 has already happened, and raising would only discard its record and, for a
 non-idempotent tool, risk running it again on resume. `gakudan_audit` gains
@@ -53,8 +61,14 @@ would leak them.
 
 - A sink now sees one or two synchronous writes per tool call. The default
   kura sink is one insert each.
-- A tool worker killed by an exit that `safe_run_tool` does not catch leaves
-  `tool_started` without `tool_finished`. That gap is itself the evidence
-  that the call did not complete normally.
+- A `tool_started` without a `tool_finished` means the call did not
+  complete normally *or* its `tool_finished` record was dropped by the sink
+  (best-effort writes are logged when they fail). It is not by itself proof
+  that the tool had no effect.
+- With `gakudan_audit_kura`, every write for a run serialises on a lock of
+  the run's first row, so the `tool_started` writes of parallel tools run
+  one after another and parallel tools no longer start at the same instant.
+- The number of tool calls in one model response is not capped here; each
+  now costs two audit writes. A cap is a separate change.
 - A tool the model names but the agent does not have is not recorded; it
   never runs, and the transcript holds the error block.

@@ -544,8 +544,9 @@ call, which reports its old rows as `{unverifiable, Ids}`. See `m:gakudan_audit_
 guardrail decision (`guardrail_allow` / `guardrail_transform` /
 `guardrail_block`), and every tool call (`tool_started` before it runs,
 `tool_finished` with its outcome, `tool_replayed` when a cached result is
-used instead; [ADR 0031](docs/adr/0031-tool-calls-in-audit.md)). `on_error` is `log` (warn and continue) or
-`fail_closed` (halt rather than lose a record). With no sink configured
+used instead; [ADR 0031](docs/adr/0031-tool-calls-in-audit.md)).
+`on_error` is `log` (warn and continue) or `fail_closed` (halt rather
+than lose a record). With no sink configured
 audit is a no-op. The default sink uses the same kura backend as the
 checkpointer, so it needs `kura_postgres` / `kura_sqlite` too (see
 Persistence). Bring your own sink by implementing the `gakudan_audit`

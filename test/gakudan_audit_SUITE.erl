@@ -164,7 +164,7 @@ tool_error_recorded(Config) ->
 tool_fail_closed_skips_tool(Config) ->
     Sink = (sink(Config))#{on_error => fail_closed, fail_types => [tool_started]},
     ok = counter_tool_mod:reset(),
-    {Script, RunId} = start_counter(Sink),
+    {Script, RunId, _Entries} = start_counter(Sink),
     0 = counter_tool_mod:count(),
     [] = [E || E <- gakudan_audit_ets:events(Sink, RunId), maps:get(type, E) =:= tool_finished],
     ok = gakudan:stop(RunId),
@@ -173,8 +173,9 @@ tool_fail_closed_skips_tool(Config) ->
 tool_finished_best_effort(Config) ->
     Sink = (sink(Config))#{on_error => fail_closed, fail_types => [tool_finished]},
     ok = counter_tool_mod:reset(),
-    {Script, RunId} = start_counter(Sink),
+    {Script, RunId, Entries} = start_counter(Sink),
     1 = counter_tool_mod:count(),
+    true = lists:member(~"done", agent_texts(Entries)),
     _ = find_event(Sink, RunId, tool_started),
     ok = gakudan:stop(RunId),
     gen_server:stop(Script).
@@ -209,8 +210,8 @@ start_counter(Sink) ->
         audit => {gakudan_audit_ets, Sink}
     }),
     ok = gakudan:send(RunId, ~"go"),
-    {ok, _} = gakudan:await(RunId, 5000),
-    {Script, RunId}.
+    {ok, Entries} = gakudan:await(RunId, 5000),
+    {Script, RunId, Entries}.
 
 start_basic(Sink, Actor) ->
     {ok, Script} = gakudan_llm_stub_script:start_link([{text, ~"hello"}]),

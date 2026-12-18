@@ -3,9 +3,10 @@
 Audit behaviour and the chain that records must-not-lose events.
 
 Unlike the telemetry surface (ADR 0001), which is best-effort, an audit
-sink is called synchronously before the action proceeds, so a regulated
-operator has a durable record of who started a run, which tools ran, which policy
-decisions fired, and when a human intervened. See [ADR 0012](docs/adr/0012-audit-logging.md).
+sink is called synchronously, so a regulated operator has a durable record
+of who started a run, which tools ran, which policy decisions fired, and
+when a human intervened. See [ADR 0012](docs/adr/0012-audit-logging.md) and
+[ADR 0031](docs/adr/0031-tool-calls-in-audit.md).
 
 A sink is configured per run or as an app-env default, exactly like the
 checkpointer:
@@ -65,7 +66,10 @@ sink is configured.
 """.
 -callback init(Opts :: map()) -> {ok, State :: term()} | {error, term()}.
 
--doc "Persist a single audit event. Called synchronously, before the action proceeds.".
+-doc """
+Persist a single audit event. Called synchronously: before the action for
+most events, after it for `tool_finished` and `run_stopped`.
+""".
 -callback record(State :: term(), event()) -> ok | {error, term()}.
 
 -doc """
