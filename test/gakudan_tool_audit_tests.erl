@@ -70,6 +70,34 @@ replay_test() ->
     [{_, #{inserted_at := At}}] = ets:tab2list(maps:get(tools, Backend)),
     ?assert(is_integer(At)).
 
+reused_id_runs_again_test() ->
+    Backend = gakudan_checkpointer_ets:new(),
+    ok = gakudan_checkpointer_ets:reset(Backend),
+    {ok, Checkpointer} = gakudan_checkpointer:init(gakudan_checkpointer_ets, Backend),
+    Ctx = (ctx(#{}))#{checkpointer => Checkpointer},
+    Use = use(~"t1", ~"counter_tool"),
+    [_] = run(Ctx, counter_tool_mod, [Use]),
+    [_] = run(Ctx, counter_tool_mod, [Use#{input => #{~"other" => 1}}]),
+    ?assertEqual(2, counter_tool_mod:count()),
+    ?assertEqual(
+        [tool_started, tool_finished, tool_started, tool_finished],
+        [maps:get(type, E) || E <- events()]
+    ).
+
+step_key_test_() ->
+    Key = fun(Id, Name, Input) ->
+        gakudan_turn:tool_step_id(~"r", 1, a, 0, Id, Name, Input)
+    end,
+    Base = Key(~"t1", ~"search", #{~"q" => ~"x"}),
+    [
+        ?_assertEqual(Base, Key(~"t1", ~"search", #{~"q" => ~"x"})),
+        ?_assertNotEqual(Base, Key(~"t1", ~"fetch", #{~"q" => ~"x"})),
+        ?_assertNotEqual(Base, Key(~"t1", ~"search", #{~"q" => ~"y"})),
+        ?_assertNotEqual(Base, Key(~"t2", ~"search", #{~"q" => ~"x"})),
+        ?_assertNotEqual(Key(~"ab", ~"c", #{}), Key(~"a", ~"bc", #{})),
+        ?_assertEqual(64, byte_size(Base))
+    ].
+
 parallel_fail_closed_test() ->
     Ctx = ctx(#{on_error => fail_closed, fail_types => [tool_started]}),
     Uses = [use(Id, ~"counter_tool") || Id <- [~"a", ~"b"]],

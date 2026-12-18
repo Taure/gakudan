@@ -4,7 +4,7 @@
 -include_lib("kernel/include/logger.hrl").
 
 -export([run/10, run/11]).
--export([run_tools/4]).
+-export([run_tools/4, tool_step_id/7]).
 
 -type audit_ctx() :: #{
     audit => gakudan_audit:handle(),
@@ -623,7 +623,7 @@ run_one_tool(Ctx, Iter, ToolUseId, Name, #{run := RunFun, idempotent := Idempote
         false ->
             run_audited(Ctx, Call, RunFun, Input);
         true ->
-            ToolStepId = tool_step_id(RunId, Turn, AgentId, Iter, ToolUseId),
+            ToolStepId = tool_step_id(RunId, Turn, AgentId, Iter, ToolUseId, Name, Input),
             case gakudan_checkpointer:load_tool_result(Checkpointer, RunId, ToolStepId) of
                 {ok, #{output := Cached}} ->
                     audit_tool(Ctx, tool_replayed, Call),
@@ -656,19 +656,25 @@ tool_result_block(Id, {error, Reason}) ->
         content => iolist_to_binary(io_lib:format("error: ~p", [Reason]))
     }.
 
-tool_step_id(RunId, Turn, AgentId, Iter, ToolUseId) ->
-    Input = iolist_to_binary([
+%% The tool name and input are part of the key: a backend that reuses or
+%% predicts tool_use ids must not replay one call's result for another.
+%% Every part is length-prefixed so no two keys share an encoding.
+-doc false.
+-spec tool_step_id(
+    binary(), non_neg_integer(), atom(), non_neg_integer(), binary(), binary(), term()
+) -> binary().
+tool_step_id(RunId, Turn, AgentId, Iter, ToolUseId, Name, Input) ->
+    Parts = [
         RunId,
-        $|,
         integer_to_binary(Turn),
-        $|,
         atom_to_binary(AgentId),
-        $|,
         integer_to_binary(Iter),
-        $|,
-        ToolUseId
-    ]),
-    binary:encode_hex(crypto:hash(sha256, Input), lowercase).
+        ToolUseId,
+        Name,
+        crypto:hash(sha256, term_to_binary(Input, [deterministic]))
+    ],
+    Encoded = [<<(byte_size(P)):32, P/binary>> || P <- Parts],
+    binary:encode_hex(crypto:hash(sha256, Encoded), lowercase).
 
 persist_tool_result(Checkpointer, RunId, ToolStepId, AgentId, Turn, Name, Output) ->
     Record = #{
