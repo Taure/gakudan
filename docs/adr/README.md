@@ -50,3 +50,4 @@ with a new one.
 | [0028](0028-claude-5-models.md) | Claude 5 models in the Anthropic backend |
 | [0029](0029-per-run-agent-options.md) | Per-run agent options, and total config redaction |
 | [0030](0030-tool-result-budget.md) | Tool-result budget inside a turn |
+| [0032](0032-max-tool-calls.md) | Cap on tool calls per model response |

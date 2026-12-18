@@ -242,6 +242,11 @@ messages get a one-line stub. See
 tool_result_budget() -> #{max_tokens => 20000, keep => 3}.
 ```
 
+The tool calls of one model response run in parallel, at most 16 of them.
+Calls past that are not run; each gets an error result so the model can ask
+again with fewer. An agent sets its own limit with `max_tool_calls/0`. See
+[ADR 0032](docs/adr/0032-max-tool-calls.md).
+
 ## Fork from a checkpoint
 
 With a checkpointer configured, branch a new run from any persisted step of

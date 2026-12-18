@@ -17,6 +17,12 @@ and gakudan uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- **At most 16 tool calls from one model response run** (ADR 0032). The
+  model, or a prompt injection, chose how many ran in parallel; with an
+  audit sink each one also costs two database writes. Calls past the limit
+  get an error result and do not run. An agent changes the limit with the
+  optional `max_tool_calls/0` callback.
+
 - **Outbound HTTP no longer lets the upstream steer the client** (#84). Every
   request goes through `gakudan_http`:
   - Redirects are not followed. A `3xx` from `base_url` or an MCP `token_url`

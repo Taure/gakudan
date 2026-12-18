@@ -41,6 +41,13 @@ says so. Default: 10.
 -callback max_tool_iterations() -> pos_integer().
 
 -doc """
+Optional cap on the tool calls run from one model response. Calls past it
+are not run and get an error result asking the model to make fewer at once.
+Default: 16. See [ADR 0032](docs/adr/0032-max-tool-calls.md).
+""".
+-callback max_tool_calls() -> pos_integer().
+
+-doc """
 Optional cap on how much earlier tool output one turn keeps resending. Once the
 tool output still in full passes `max_tokens` (estimated from its size), the
 output of every tool result but those in the last `keep` tool-result messages
@@ -71,16 +78,22 @@ model that can choose its own namespace can read another tenant's data.
 """.
 -callback tools(Opts :: map()) -> [tool_spec()].
 
--export([request_options/1, max_tool_iterations/1, tool_result_budget/1, tools/2]).
+-export([request_options/1, max_tool_iterations/1, max_tool_calls/1, tool_result_budget/1, tools/2]).
 
 %% tools/0 and tools/1 are both optional and `tools/2` picks at runtime, the
 %% same shape gakudan_tool uses for spec/0 + spec/1 (ADR 0006). An agent with
 %% no tools may now declare neither.
 -optional_callbacks([
-    request_options/0, max_tool_iterations/0, tool_result_budget/0, tools/0, tools/1
+    request_options/0,
+    max_tool_iterations/0,
+    max_tool_calls/0,
+    tool_result_budget/0,
+    tools/0,
+    tools/1
 ]).
 
 -define(DEFAULT_MAX_TOOL_ITERATIONS, 10).
+-define(DEFAULT_MAX_TOOL_CALLS, 16).
 
 -doc "Resolve an agent's tools, preferring the opts-aware `tools/1`.".
 -spec tools(module(), map()) -> [tool_spec()].
@@ -107,8 +120,16 @@ request_options(Mod) ->
 -spec max_tool_iterations(module()) -> pos_integer().
 max_tool_iterations(Mod) ->
     case erlang:function_exported(Mod, max_tool_iterations, 0) of
-        true -> positive(Mod, Mod:max_tool_iterations());
+        true -> positive(bad_max_tool_iterations, Mod, Mod:max_tool_iterations());
         false -> ?DEFAULT_MAX_TOOL_ITERATIONS
+    end.
+
+-doc "Resolve an agent module's optional max_tool_calls callback, defaulting to 16.".
+-spec max_tool_calls(module()) -> pos_integer().
+max_tool_calls(Mod) ->
+    case erlang:function_exported(Mod, max_tool_calls, 0) of
+        true -> positive(bad_max_tool_calls, Mod, Mod:max_tool_calls());
+        false -> ?DEFAULT_MAX_TOOL_CALLS
     end.
 
 -doc "Resolve an agent module's optional tool_result_budget callback, or `undefined`.".
@@ -126,5 +147,5 @@ budget(_Mod, #{max_tokens := Max, keep := Keep} = Budget) when
 budget(Mod, Other) ->
     error({bad_tool_result_budget, Mod, Other}).
 
-positive(_Mod, N) when is_integer(N), N > 0 -> N;
-positive(Mod, Other) -> error({bad_max_tool_iterations, Mod, Other}).
+positive(_Tag, _Mod, N) when is_integer(N), N > 0 -> N;
+positive(Tag, Mod, Other) -> error({Tag, Mod, Other}).
