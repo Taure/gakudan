@@ -17,6 +17,12 @@ and gakudan uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- **Tool-use ids from a model backend are bounded.** The Anthropic backend
+  passed the `tool_use` id through unchecked, so a gateway behind `base_url`
+  could send a number, a list or a megabyte string; it reaches the audit
+  trail and the checkpoint key. Anthropic and OpenAI now replace any id that
+  is not a binary of 1 to 256 bytes with a generated one.
+
 - **Outbound HTTP no longer lets the upstream steer the client** (#84). Every
   request goes through `gakudan_http`:
   - Redirects are not followed. A `3xx` from `base_url` or an MCP `token_url`

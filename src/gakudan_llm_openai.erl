@@ -49,6 +49,7 @@ Non-streaming: gakudan replays the completed response as stream events, and
 -define(COMPLETIONS_PATH, "/chat/completions").
 -define(DEFAULT_MAX_TOKENS, 4096).
 -define(DEFAULT_TIMEOUT, 60_000).
+-define(MAX_TOOL_USE_ID, 256).
 -define(STRUCTURED_OUTPUT_NAME, ~"structured_output").
 -define(DENIED_HEADERS, [
     "authorization",
@@ -321,7 +322,10 @@ tool_use(#{~"function" := #{~"name" := Name} = Function} = Call) when
         input => arguments(maps:get(~"arguments", Function, <<>>))
     }.
 
-tool_call_id(#{~"id" := Id}) when is_binary(Id), Id =/= <<>> -> Id;
+tool_call_id(#{~"id" := Id}) when
+    is_binary(Id), byte_size(Id) > 0, byte_size(Id) =< ?MAX_TOOL_USE_ID
+->
+    Id;
 tool_call_id(_) ->
     iolist_to_binary([~"oai_tu_", integer_to_binary(erlang:unique_integer([positive]))]).
 
