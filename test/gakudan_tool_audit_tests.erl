@@ -159,6 +159,7 @@ ctx(Opts) ->
         turn => 1,
         actor => #{id => ~"u_1"},
         checkpointer => undefined,
+        max_tool_calls => 16,
         audit => gakudan_audit:init({gakudan_audit_ets, maps:merge(Sink, Opts)})
     }.
 

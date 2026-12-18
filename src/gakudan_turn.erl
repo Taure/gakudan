@@ -99,6 +99,7 @@ run(
         model => Model,
         request_options => RequestOptions,
         max_tool_iterations => gakudan_agent:max_tool_iterations(AgentMod),
+        max_tool_calls => gakudan_agent:max_tool_calls(AgentMod),
         tool_result_budget => gakudan_agent:tool_result_budget(AgentMod),
         turn => Turn,
         checkpointer => Checkpointer,
@@ -510,17 +511,44 @@ collect_text(Content) ->
 %% more run concurrently on monitored workers and are gathered back in the
 %% original block order, so result ordering is independent of completion
 %% order. Each worker is monitored, so a crashing tool surfaces as an error
-%% block rather than taking down the turn. See ADR 0020.
+%% block rather than taking down the turn. See ADR 0020. Calls past
+%% max_tool_calls get an error result and do not run (ADR 0032).
 run_tools(Ctx, Iter, ResolvedTools, ToolUses) ->
     NameMap = maps:from_list([
         {maps:get(name, maps:get(spec, R)), R}
      || R <- ResolvedTools
     ]),
-    case ToolUses of
-        [] -> [];
-        [Single] -> [run_tool_block(Ctx, Iter, NameMap, Single)];
-        _ -> run_tools_parallel(Ctx, Iter, NameMap, ToolUses)
-    end.
+    {Run, Refused} = cap(Ctx, ToolUses),
+    Ran =
+        case Run of
+            [] -> [];
+            [Single] -> [run_tool_block(Ctx, Iter, NameMap, Single)];
+            _ -> run_tools_parallel(Ctx, Iter, NameMap, Run)
+        end,
+    Ran ++ refuse(Ctx, Refused).
+
+cap(#{max_tool_calls := Max}, ToolUses) when length(ToolUses) > Max ->
+    lists:split(Max, ToolUses);
+cap(#{max_tool_calls := _}, ToolUses) ->
+    {ToolUses, []}.
+
+refuse(_Ctx, []) ->
+    [];
+refuse(#{max_tool_calls := Max} = Ctx, Refused) ->
+    ?LOG_WARNING(#{
+        msg => "tool calls over the per-response limit not run",
+        run_id => maps:get(run_id, Ctx),
+        agent_id => maps:get(agent_id, Ctx),
+        limit => Max,
+        refused => length(Refused)
+    }),
+    Content = iolist_to_binary([
+        ~"not run: more than ", integer_to_binary(Max), ~" tool calls in one response"
+    ]),
+    [
+        #{type => tool_result, tool_use_id => Id, is_error => true, content => Content}
+     || #{id := Id} <- Refused
+    ].
 
 run_tools_parallel(Ctx, Iter, NameMap, ToolUses) ->
     Parent = self(),

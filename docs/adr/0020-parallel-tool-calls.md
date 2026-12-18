@@ -4,7 +4,8 @@ Date: 2026-06-01
 
 ## Status
 
-Accepted.
+Accepted. At most `max_tool_calls` per response run, see
+[ADR 0032](0032-max-tool-calls.md).
 
 ## Context
 
