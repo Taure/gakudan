@@ -321,9 +321,8 @@ tool_use(#{~"function" := #{~"name" := Name} = Function} = Call) when
         input => arguments(maps:get(~"arguments", Function, <<>>))
     }.
 
-tool_call_id(#{~"id" := Id}) when is_binary(Id), Id =/= <<>> -> Id;
-tool_call_id(_) ->
-    iolist_to_binary([~"oai_tu_", integer_to_binary(erlang:unique_integer([positive]))]).
+tool_call_id(Call) ->
+    gakudan_llm:tool_use_id(maps:get(~"id", Call, undefined), ~"oai_tu_").
 
 %% A model can emit malformed argument JSON. Pass it through under one key so
 %% the tool's own validation reports it, rather than failing the whole turn.

@@ -601,9 +601,12 @@ run_tool_block(Ctx, Iter, NameMap, #{id := Id, name := Name, input := Input}) ->
                 type => tool_result,
                 tool_use_id => Id,
                 is_error => true,
-                content => <<"unknown tool: ", Name/binary>>
+                content => unknown_tool(Name)
             }
     end.
+
+unknown_tool(Name) when is_binary(Name), byte_size(Name) =< 64 -> <<"unknown tool: ", Name/binary>>;
+unknown_tool(_) -> ~"unknown tool".
 
 %% Run a single tool, caching its result under a deterministic key so a
 %% resumed turn replays the result instead of re-running the tool (ADR

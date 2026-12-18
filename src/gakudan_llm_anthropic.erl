@@ -414,14 +414,17 @@ stop_reason_to_atom(_Other) -> unknown.
 
 parse_block(#{~"type" := ~"text", ~"text" := T}) ->
     #{type => text, text => T};
-parse_block(#{~"type" := ~"tool_use", ~"id" := Id, ~"name" := Name, ~"input" := Input}) ->
-    #{type => tool_use, id => Id, name => Name, input => Input};
+parse_block(#{~"type" := ~"tool_use", ~"name" := Name, ~"input" := Input} = Block) ->
+    #{type => tool_use, id => tool_use_id(Block), name => Name, input => Input};
 parse_block(#{~"type" := ~"thinking", ~"thinking" := T, ~"signature" := S}) ->
     #{type => thinking, thinking => T, signature => S};
 parse_block(#{~"type" := ~"redacted_thinking", ~"data" := D}) ->
     #{type => redacted_thinking, data => D};
 parse_block(Other) ->
     unknown_block(Other).
+
+tool_use_id(Block) ->
+    gakudan_llm:tool_use_id(maps:get(~"id", Block, undefined), ~"ant_tu_").
 
 %% Kept as received so the turn can be replayed; warned once per type and
 %% calling process, for a bounded number of types.
@@ -606,8 +609,8 @@ apply_anthropic_event(
         case Block of
             #{~"type" := ~"text"} ->
                 #{type => text, text => <<>>};
-            #{~"type" := ~"tool_use", ~"id" := Id, ~"name" := Name} ->
-                #{type => tool_use, id => Id, name => Name, partial_json => <<>>};
+            #{~"type" := ~"tool_use", ~"name" := Name} ->
+                #{type => tool_use, id => tool_use_id(Block), name => Name, partial_json => <<>>};
             #{~"type" := ~"thinking"} ->
                 #{
                     type => thinking,
