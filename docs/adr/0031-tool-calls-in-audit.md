@@ -39,7 +39,10 @@ unrecorded; the turn or the worker fails exactly as for a guardrail event.
 has already happened, and raising would only discard its record and, for a
 non-idempotent tool, risk running it again on resume. `gakudan_audit` gains
 `record_best_effort/2` for this, and the run statem uses it for
-`run_stopped`.
+`run_stopped`. It also catches a sink that raises instead of returning
+`{error, _}` (a timed-out `gen_server:call` to a producer, say), logs it and
+returns `ok`; otherwise such a sink would crash the turn after the side
+effect and bring back the double run.
 
 **No content.** Tool input, output and error reasons stay out of the event,
 as ADR 0012 requires. A hash of the input was considered and rejected: tool

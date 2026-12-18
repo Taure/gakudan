@@ -14,7 +14,8 @@ and gakudan uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   call; `tool_finished` carries the outcome and duration and is always
   best-effort; `tool_replayed` marks a cached result used instead of a run.
   No tool input or output goes into an event. New
-  `gakudan_audit:record_best_effort/2`.
+  `gakudan_audit:record_best_effort/2`, which never raises, even when the
+  sink does.
 
 - **An agent sets how many tool calls one turn may make**, with the optional
   `max_tool_iterations/0` callback (default 10, as before). A turn that

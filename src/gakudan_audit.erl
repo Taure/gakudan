@@ -115,15 +115,29 @@ record(#{mod := Mod, state := State, on_error := OnError}, Event) ->
     end.
 
 -doc """
-Record an event with the `log` policy whatever the handle says. For events
-that fire after the action already happened, where failing closed would
-only discard the record of something that cannot be undone.
+Record an event with the `log` policy whatever the handle says, and never
+raise, even when the sink itself raises. For events that fire after the
+action already happened, where failing would only discard the record of
+something that cannot be undone.
 """.
 -spec record_best_effort(handle(), event()) -> ok.
-record_best_effort(undefined, Event) ->
-    record(undefined, Event);
-record_best_effort(Handle, Event) ->
-    record(Handle#{on_error => log}, Event).
+record_best_effort(undefined, _Event) ->
+    ok;
+record_best_effort(#{mod := Mod} = Handle, Event) ->
+    try
+        record(Handle#{on_error => log}, Event)
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(#{
+                msg => "audit sink raised on a best-effort event",
+                sink => Mod,
+                event_type => maps:get(type, Event),
+                run_id => maps:get(run_id, Event),
+                class => Class,
+                reason => Reason
+            }),
+            ok
+    end.
 
 handle_error(log, Mod, Event, Reason) ->
     ?LOG_WARNING(#{
