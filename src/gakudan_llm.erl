@@ -21,6 +21,7 @@ it transparently fall back to `complete/2` wrapped in a single
 
 -export([stream/4]).
 -export([error_class/1]).
+-export([tool_use_id/2]).
 
 -export_type([request/0, response/0, content_block/0, usage/0, stream_event/0, tool_choice/0]).
 
@@ -153,3 +154,23 @@ forward_synthetic_events(Subscriber, Ref, #{content := Content}) ->
         end,
         Content
     ).
+
+-doc """
+A tool-use id from a model backend, kept when it is 1 to 256 bytes of
+letters, digits and `_ - . :`, otherwise replaced by `Prefix` and 24 random
+hex characters. A gateway behind `base_url` can send anything as the id, and
+it reaches the audit trail, the checkpointed response and every later request
+to the model. The replacement is stored with the response, so a resumed turn
+uses it too.
+""".
+-spec tool_use_id(term(), binary()) -> binary().
+tool_use_id(Id, Prefix) when is_binary(Id), byte_size(Id) > 0, byte_size(Id) =< 256 ->
+    case re:run(Id, ~"\\A[A-Za-z0-9_.:-]+\\z", [{capture, none}]) of
+        match -> Id;
+        nomatch -> fresh_id(Prefix)
+    end;
+tool_use_id(_Id, Prefix) ->
+    fresh_id(Prefix).
+
+fresh_id(Prefix) ->
+    <<Prefix/binary, (binary:encode_hex(crypto:strong_rand_bytes(12), lowercase))/binary>>.
