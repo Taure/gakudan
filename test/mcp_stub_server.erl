@@ -72,7 +72,7 @@ loop(State) ->
             check_messages(State1);
         {error, timeout} ->
             check_messages(State);
-        {error, closed} ->
+        {error, Closed} when Closed =:= closed; Closed =:= einval ->
             ok
     end.
 
