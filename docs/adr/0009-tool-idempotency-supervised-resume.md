@@ -52,7 +52,7 @@ records:
 -callback load_tool_result(state(), run_id(), tool_step_id()) ->
     {ok, tool_result_record()} | {error, not_found}.
 
-tool_step_id() :: binary(). %% hash(run_id | turn | agent_id | iter | tool_use_id)
+tool_step_id() :: binary(). %% see the 2026-12-19 amendment below
 ```
 
 In `gakudan_turn`, before invoking a tool, compute `tool_step_id` and
@@ -150,3 +150,33 @@ for the next message.
   two new behaviour callbacks; existing checkpointer implementations
   must add them. The in-memory test checkpointer and `..._kura` ship
   with the change.
+
+## Amendment 2026-12-19: the key covers the call, not only its id
+
+The key above relied on the same `tool_use_id` reappearing on replay. It
+does when the model response was checkpointed. It does not when the step
+was never saved (`save_step` failed, or was too large) and the model is
+called again: Gemini numbers its ids per response (`gem_tu_1`, ...), and
+a gateway behind `base_url` can send any id, including one id twice. A
+resumed turn could then replay one call's result for a different tool or
+input.
+
+`tool_step_id` is now sha256 over these parts, each prefixed with its
+length as a 64-bit integer: the domain `gakudan/tool-step/v2`, run id,
+turn, agent id, iteration, `tool_use_id`, tool name, and sha256 of the
+input as JSON with keys sorted and no whitespace. The input is hashed as
+JSON, not `term_to_binary`, because OTP keeps the external term format
+stable only within one major release; a run resumed on a newer OTP must
+find its cached results. A known-answer test pins the encoding, and a
+second implementation (Python) gives the same key.
+
+A checkpointer must return a saved step's response as it was saved: a
+step stored as JSON that comes back with different input (atom keys as
+strings, a float rewritten) misses the cache, and the tool runs again.
+
+Upgrade: keys from before this change never match. Each turn replayed on
+resume runs its cacheable tool calls again, side effects included, while
+the model steps that follow still come from the cache. Let active runs
+finish before upgrading; runs that are idle or awaiting a human are not
+affected.
+

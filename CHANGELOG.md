@@ -26,6 +26,17 @@ and gakudan uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- **A cached tool result is replayed only for the same call** (ADR 0009,
+  amended). The cache key held the run, turn, agent, iteration and
+  `tool_use` id. When a model step was not saved and the model was called
+  again, a backend that numbers ids per response (Gemini) or a gateway that
+  repeats them could make a resumed turn replay one call's result for a
+  different tool or input. The key now also covers the tool name and a
+  digest of the input as sorted-key JSON, length-prefixed behind a
+  versioned domain. Upgrade: let active runs finish first. Keys from before
+  never match, so a turn replayed on resume runs its tool calls again, side
+  effects included; idle runs and runs awaiting a human are not affected.
+
 - **At most 16 tool calls from one model response run** (ADR 0032). The
   model, or a prompt injection, chose how many ran in parallel; with an
   audit sink each one also costs two database writes. Calls past the limit
