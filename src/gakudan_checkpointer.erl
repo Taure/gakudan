@@ -17,6 +17,11 @@ Two collections live in this contract:
 - **Tool-result records** are append-only per executed tool call. On
   resume, a cached result is replayed instead of re-running the tool, so
   side effects are exactly-once at the library boundary (ADR 0009).
+
+A step record's response must load back as it was saved. The tool cache key
+covers each tool call's input, so a store that changes it on the way back
+(atom keys as strings, a float rewritten) misses the cache and the tool runs
+again.
 """.
 
 -define(SECRET_LLM_OPTS, [api_key, access_token, token_fun]).

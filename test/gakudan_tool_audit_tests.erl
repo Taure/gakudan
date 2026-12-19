@@ -98,6 +98,35 @@ step_key_test_() ->
         ?_assertEqual(64, byte_size(Base))
     ].
 
+step_key_golden_test() ->
+    Input = #{
+        ~"q" => ~"x", ~"flag" => true, ~"none" => null, ~"f" => 1.5, ~"xs" => [1, #{~"k" => ~"v"}]
+    },
+    ?assertEqual(
+        ~"e5cbb6e17fb7e3cbd0491690621beb3287ba538e50f0779c4f5217584ab0e4c1",
+        gakudan_turn:tool_step_id(~"r", 1, a, 0, ~"t1", ~"search", Input)
+    ).
+
+key_order_ignored_test() ->
+    A = maps:from_list([{~"a", 1}, {~"b", #{~"c" => 2, ~"d" => 3}}]),
+    B = maps:from_list([{~"b", #{~"d" => 3, ~"c" => 2}}, {~"a", 1}]),
+    ?assertEqual(
+        gakudan_turn:tool_step_id(~"r", 1, a, 0, ~"t1", ~"s", A),
+        gakudan_turn:tool_step_id(~"r", 1, a, 0, ~"t1", ~"s", B)
+    ).
+
+replay_json_input_test() ->
+    Backend = gakudan_checkpointer_ets:new(),
+    ok = gakudan_checkpointer_ets:reset(Backend),
+    {ok, Checkpointer} = gakudan_checkpointer:init(gakudan_checkpointer_ets, Backend),
+    Ctx = (ctx(#{}))#{checkpointer => Checkpointer},
+    Input = #{~"flag" => true, ~"n" => null, ~"f" => 1.5, ~"xs" => [1, #{~"k" => ~"v"}]},
+    Use = (use(~"t1", ~"counter_tool"))#{input => Input},
+    [_] = run(Ctx, counter_tool_mod, [Use]),
+    Decoded = binary_to_term(term_to_binary(Use), [safe]),
+    [_] = run(Ctx, counter_tool_mod, [Decoded]),
+    ?assertEqual(1, counter_tool_mod:count()).
+
 parallel_fail_closed_test() ->
     Ctx = ctx(#{on_error => fail_closed, fail_types => [tool_started]}),
     Uses = [use(Id, ~"counter_tool") || Id <- [~"a", ~"b"]],

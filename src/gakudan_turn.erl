@@ -657,24 +657,37 @@ tool_result_block(Id, {error, Reason}) ->
     }.
 
 %% The tool name and input are part of the key: a backend that reuses or
-%% predicts tool_use ids must not replay one call's result for another.
-%% Every part is length-prefixed so no two keys share an encoding.
--doc false.
+%% predicts tool_use ids must not replay one call's result for another. The
+%% input is hashed as sorted-key JSON, not as term_to_binary, which OTP only
+%% keeps stable within one major release. Every part is length-prefixed
+%% behind a versioned domain, as in gakudan_key.
 -spec tool_step_id(
-    binary(), non_neg_integer(), atom(), non_neg_integer(), binary(), binary(), term()
+    gakudan:run_id(), non_neg_integer(), atom(), non_neg_integer(), binary(), binary(), map()
 ) -> binary().
 tool_step_id(RunId, Turn, AgentId, Iter, ToolUseId, Name, Input) ->
     Parts = [
+        ~"gakudan/tool-step/v2",
         RunId,
         integer_to_binary(Turn),
         atom_to_binary(AgentId),
         integer_to_binary(Iter),
         ToolUseId,
         Name,
-        crypto:hash(sha256, term_to_binary(Input, [deterministic]))
+        crypto:hash(sha256, canonical(Input))
     ],
-    Encoded = [<<(byte_size(P)):32, P/binary>> || P <- Parts],
+    Encoded = [[<<(byte_size(P)):64>>, P] || P <- Parts],
     binary:encode_hex(crypto:hash(sha256, Encoded), lowercase).
+
+canonical(M) when is_map(M) ->
+    Pairs = [[canonical_key(K), $:, canonical(V)] || {K, V} <- lists:sort(maps:to_list(M))],
+    [${, lists:join($,, Pairs), $}];
+canonical(L) when is_list(L) ->
+    [$[, lists:join($,, [canonical(E) || E <- L]), $]];
+canonical(V) ->
+    json:encode(V).
+
+canonical_key(K) when is_binary(K) -> json:encode(K);
+canonical_key(K) when is_atom(K) -> json:encode(atom_to_binary(K)).
 
 persist_tool_result(Checkpointer, RunId, ToolStepId, AgentId, Turn, Name, Output) ->
     Record = #{
