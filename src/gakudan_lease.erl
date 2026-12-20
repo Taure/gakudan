@@ -17,6 +17,10 @@ as before.
 }}
 ```
 
+Each interval, the TTL and the batch must be positive integers, and
+`renew_interval_ms` must be below `ttl_ms`; otherwise the lease server does
+not start.
+
 `owner_id` identifies this node across the shared store. Configure a stable
 value per node for production; the default combines `node()` with a per-boot
 token, which is fine when nodes have distinct names.
@@ -44,16 +48,22 @@ enabled() -> maps:get(enabled, config(), false) =:= true.
 config() -> application:get_env(gakudan, lease, #{}).
 
 -spec ttl_ms() -> pos_integer().
-ttl_ms() -> maps:get(ttl_ms, config(), ?DEFAULT_TTL_MS).
+ttl_ms() -> pos_int(ttl_ms, ?DEFAULT_TTL_MS).
 
 -spec renew_interval_ms() -> pos_integer().
-renew_interval_ms() -> maps:get(renew_interval_ms, config(), ?DEFAULT_RENEW_MS).
+renew_interval_ms() -> pos_int(renew_interval_ms, ?DEFAULT_RENEW_MS).
 
 -spec claim_interval_ms() -> pos_integer().
-claim_interval_ms() -> maps:get(claim_interval_ms, config(), ?DEFAULT_CLAIM_MS).
+claim_interval_ms() -> pos_int(claim_interval_ms, ?DEFAULT_CLAIM_MS).
 
 -spec claim_batch() -> pos_integer().
-claim_batch() -> maps:get(claim_batch, config(), ?DEFAULT_BATCH).
+claim_batch() -> pos_int(claim_batch, ?DEFAULT_BATCH).
+
+pos_int(Key, Default) ->
+    case maps:get(Key, config(), Default) of
+        N when is_integer(N), N > 0 -> N;
+        Bad -> error({bad_lease_config, Key, Bad})
+    end.
 
 -spec owner_id() -> gakudan_checkpointer:owner_id().
 owner_id() ->

@@ -109,8 +109,12 @@ before the claim. When the claimed run is still live on the claiming node:
 - Otherwise another owner may have moved the run on. The lease server stops
   the local copy through the lease-lost path, which never writes, re-reads the
   row and resumes the run from the claimed snapshot only if it is still
-  active. If the copy does not stop within 5 s, the lease is released for the
-  next sweep. A backend that does not set `prior_owner` gets this branch.
+  active. A copy slow to stop (usually blocked in a database call) is left to
+  a separate process after 5 s, so the batch moves on: it waits up to one TTL
+  for the copy to exit, then does the same re-read and resume. The copy stays
+  registered meanwhile, so this node keeps renewing the lease and no other
+  node takes the run. A backend that does not set `prior_owner` gets this
+  branch.
 
 Nothing renews a claimed run until it is registered, so the lease server
 renews each one just before resuming it and skips a run another node has
@@ -118,7 +122,10 @@ taken meanwhile.
 
 Residual: a stale copy keeps running until it handles the lease-lost signal,
 which is later the further down the claim batch it is. Its snapshot writes in
-that window are replaced by the resumed copy's next save, but its LLM step and
+that window are replaced by the resumed copy's next save (the resume uses the
+claimed snapshot, not the row). If the copy outlives the handover's one-TTL
+wait, the claimed snapshot is dropped and the next sweep resumes from the row.
+Its LLM step and
 tool-result rows stay in the ledger (they carry no owner check) and become the
 history the resumed copy replays, on top of any external side effects. A
 per-claim epoch checked on every write would close the window.
@@ -146,9 +153,14 @@ today.
 }}
 ```
 
-`renew_interval_ms` must be below `ttl_ms`; otherwise `gakudan_lease_server`
-refuses to start with `{bad_lease_config, renew_interval_not_below_ttl}`, since
-every lease would lapse between renews.
+The intervals, the TTL and the batch must be positive integers, and
+`renew_interval_ms` must be below `ttl_ms` (otherwise every lease lapses
+between renews). `gakudan_lease_server` refuses to start on a bad value with
+`{bad_lease_config, Key, Value}` or `{bad_lease_config,
+renew_interval_not_below_ttl}`, so gakudan fails to boot.
+
+A claim backend must also implement `renew_leases/4`; the lease server renews
+each claimed run before resuming it.
 
 ### Schema + telemetry
 

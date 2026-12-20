@@ -75,6 +75,7 @@ it is safe to run without Docker. Connection is overridable via
     lease_owned_insert/1,
     lease_reclaim_after_loss/1,
     lease_late_renew_keeps_run/1,
+    lease_handover_after_slow_stop/1,
     ckpt_wrong_key_skips/1,
     claim_not_starved_by_large_junk/1,
     claim_read_budget/1,
@@ -149,6 +150,7 @@ all() ->
         lease_owned_insert,
         lease_reclaim_after_loss,
         lease_late_renew_keeps_run,
+        lease_handover_after_slow_stop,
         ckpt_wrong_key_skips,
         claim_not_starved_by_large_junk,
         claim_read_budget,
@@ -1278,6 +1280,41 @@ lease_reclaim_after_loss(_Config) ->
     ok = expire(RunId),
     {ok, #{run_statem := Stale}} = gakudan_registry:lookup(RunId),
     gakudan_lease_server ! claim,
+    ok = await_new_statem(RunId, Stale, 50),
+    ok = gakudan:stop(RunId),
+    {ok, Final} = gakudan_checkpointer:load_snapshot(H, RunId),
+    ?assertEqual(completed, maps:get(status, Final)),
+    ?assertEqual(7, maps:get(turn, Final)).
+
+%% As above, but the stale copy is too slow to stop within the claim's wait,
+%% and a write it was blocked on lands after the claim. The claimed snapshot
+%% must still win once the copy is gone.
+lease_handover_after_slow_stop(_Config) ->
+    RunId = lease_run(),
+    H = checkpointer(),
+    ok = expire(RunId),
+    {ok, [Claimed]} = gakudan_checkpointer:claim_runs(H, ~"node-b", #{
+        lease_ttl_ms => 60000, limit => 10
+    }),
+    ok = gakudan_checkpointer:save_snapshot(H, Claimed#{
+        turn => 7,
+        owner => ~"node-b",
+        lease_ttl_ms => 60000,
+        updated_at => erlang:system_time(millisecond)
+    }),
+    ok = expire(RunId),
+    {ok, #{run_statem := Stale}} = gakudan_registry:lookup(RunId),
+    ok = sys:suspend(Stale),
+    gakudan_lease_server ! claim,
+    ok = await_lease(RunId, 50),
+    timer:sleep(5500),
+    ok = gakudan_checkpointer:save_snapshot(H, Claimed#{
+        turn => 0,
+        owner => ~"node-a",
+        lease_ttl_ms => 600_000,
+        updated_at => erlang:system_time(millisecond)
+    }),
+    ok = sys:resume(Stale),
     ok = await_new_statem(RunId, Stale, 50),
     ok = gakudan:stop(RunId),
     {ok, Final} = gakudan_checkpointer:load_snapshot(H, RunId),

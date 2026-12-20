@@ -120,6 +120,8 @@ again.
 %% Optional, for horizontal scale-out (ADR 0023). A backend that does not
 %% implement these supports single-node operation only; the lease wrappers
 %% below return `{error, not_supported}`.
+%% A backend with claim_runs/3 must also implement renew_leases/4: the lease
+%% server renews each claimed run before resuming it.
 %% claim_runs/3 sets `prior_owner` on each snapshot to the row's owner before
 %% the claim. Without it, a run still live on the claiming node is treated as
 %% stale and restarted from the claimed snapshot.

@@ -178,6 +178,13 @@ needs an anchor outside the checkpoint tables, for example the snapshot MAC
 recorded in the keyed audit chain (ADR 0025) on every save and compared on
 load. That is future work.
 
+The lease columns (`owner_id`, `lease_expires_at`, ADR 0023) are not covered
+by the MAC either. A writer of the database can already choose which node owns
+a run. Since a claim reports the row's `owner_id` as `prior_owner`, the same
+writer can also make a node keep a live copy it would otherwise stop. That is
+no new capability, but it is a lease decision taken on unauthenticated
+data.
+
 ### Rows written before the key
 
 They have no MAC and are refused. `gakudan_checkpointer_kura:seal_legacy/2`

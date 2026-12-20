@@ -27,15 +27,27 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 init([]) ->
-    case gakudan_lease:renew_interval_ms() < gakudan_lease:ttl_ms() of
-        true ->
+    case check_config() of
+        ok ->
             process_flag(trap_exit, true),
             OwnerId = gakudan_lease:owner_id(),
             self() ! claim,
             self() ! renew,
             {ok, #{owner => OwnerId, claimer => undefined}};
-        false ->
-            {stop, {bad_lease_config, renew_interval_not_below_ttl}}
+        {error, Reason} ->
+            {stop, Reason}
+    end.
+
+check_config() ->
+    try
+        _ = gakudan_lease:claim_interval_ms(),
+        _ = gakudan_lease:claim_batch(),
+        case gakudan_lease:renew_interval_ms() < gakudan_lease:ttl_ms() of
+            true -> ok;
+            false -> {error, {bad_lease_config, renew_interval_not_below_ttl}}
+        end
+    catch
+        error:{bad_lease_config, _, _} = Reason -> {error, Reason}
     end.
 
 handle_call(_Msg, _From, State) ->
@@ -103,10 +115,19 @@ guarded(Snapshot, Handle, OwnerId) ->
             error
     end.
 
-resume_claimed(#{run_id := RunId, config := Config} = Snapshot, Handle, OwnerId) ->
+resume_claimed(Snapshot, Handle, OwnerId) ->
     maybe
         ok ?= gakudan_checkpointer:resumable(Snapshot),
         ok ?= stop_stale(Snapshot, Handle, OwnerId),
+        resume(Snapshot, Handle, OwnerId)
+    else
+        already_running -> already_running;
+        handover -> handover;
+        {error, _} = Err -> failed(Snapshot, Err)
+    end.
+
+resume(#{run_id := RunId, config := Config} = Snapshot, Handle, OwnerId) ->
+    maybe
         ok ?= hold(Handle, OwnerId, RunId),
         {ok, _Sup, _RunId} ?= gakudan_runs_sup:resume_run(Config, Snapshot),
         telemetry:execute(
@@ -119,17 +140,17 @@ resume_claimed(#{run_id := RunId, config := Config} = Snapshot, Handle, OwnerId)
             }
         )
     else
-        already_running ->
-            already_running;
-        {error, Reason} ->
-            ?LOG_WARNING(#{event => gakudan_lease_resume_failed, run_id => RunId, reason => Reason}),
-            telemetry:execute(
-                [gakudan, resume, failed],
-                #{system_time => erlang:system_time()},
-                #{run_id => RunId, reason => Reason}
-            ),
-            error
+        {error, _} = Err -> failed(Snapshot, Err)
     end.
+
+failed(#{run_id := RunId}, {error, Reason}) ->
+    ?LOG_WARNING(#{event => gakudan_lease_resume_failed, run_id => RunId, reason => Reason}),
+    telemetry:execute(
+        [gakudan, resume, failed],
+        #{system_time => erlang:system_time()},
+        #{run_id => RunId, reason => Reason}
+    ),
+    error.
 
 %% A claimed run can still be live here when this node's renew was late. If
 %% this node also owned the row before the claim, no other node took it in
@@ -139,12 +160,19 @@ resume_claimed(#{run_id := RunId, config := Config} = Snapshot, Handle, OwnerId)
 %% claimed snapshot. See ADR 0023.
 stop_stale(#{run_id := RunId} = Snapshot, Handle, OwnerId) ->
     case {gakudan_registry:lookup(RunId), maps:get(prior_owner, Snapshot, undefined)} of
-        {{error, not_found}, _} -> ok;
-        {{ok, _}, OwnerId} -> already_running;
-        {{ok, Entry}, _} -> stop_copy(RunId, Entry, Handle, OwnerId)
+        {{error, not_found}, _} ->
+            ok;
+        {{ok, _}, OwnerId} ->
+            already_running;
+        {{ok, #{run_sup := Sup, run_statem := Statem}}, _} ->
+            stop_copy(Sup, Statem, Snapshot, Handle, OwnerId)
     end.
 
-stop_copy(RunId, #{run_sup := Sup, run_statem := Statem}, Handle, OwnerId) ->
+%% A copy slow to stop is usually blocked in a database call. Hand the claimed
+%% snapshot to a process that resumes it once the copy is gone, so the batch
+%% moves on and the snapshot is not dropped. The copy stays registered until
+%% then, so this node keeps renewing the lease and no other node takes it.
+stop_copy(Sup, Statem, #{run_id := RunId} = Snapshot, Handle, OwnerId) ->
     ?LOG_WARNING(#{event => gakudan_lease_stale_run, run_id => RunId}),
     Ref = monitor(process, Sup),
     Statem ! gakudan_lease_lost,
@@ -152,8 +180,21 @@ stop_copy(RunId, #{run_sup := Sup, run_statem := Statem}, Handle, OwnerId) ->
         {'DOWN', Ref, process, Sup, _} -> still_active(Handle, RunId)
     after 5000 ->
         demonitor(Ref, [flush]),
-        _ = gakudan_checkpointer:release_run(Handle, OwnerId, RunId),
-        {error, stale_run_alive}
+        _ = proc_lib:spawn(fun() -> handover(Sup, Snapshot, Handle, OwnerId) end),
+        handover
+    end.
+
+handover(Sup, #{run_id := RunId} = Snapshot, Handle, OwnerId) ->
+    Ref = monitor(process, Sup),
+    receive
+        {'DOWN', Ref, process, Sup, _} ->
+            case still_active(Handle, RunId) of
+                ok -> resume(Snapshot, Handle, OwnerId);
+                {error, _} = Err -> failed(Snapshot, Err)
+            end
+    after gakudan_lease:ttl_ms() ->
+        demonitor(Ref, [flush]),
+        failed(Snapshot, {error, stale_run_alive})
     end.
 
 %% A copy that was already stopping ignores the lease-lost signal and saves

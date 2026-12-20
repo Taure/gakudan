@@ -69,6 +69,16 @@ bad_config() ->
         ?assertEqual(
             {error, {bad_lease_config, renew_interval_not_below_ttl}},
             gakudan_lease_server:start_link()
+        ),
+        application:set_env(gakudan, lease, #{enabled => true, claim_batch => 0}),
+        ?assertEqual(
+            {error, {bad_lease_config, claim_batch, 0}},
+            gakudan_lease_server:start_link()
+        ),
+        application:set_env(gakudan, lease, #{enabled => true, ttl_ms => ~"30000"}),
+        ?assertEqual(
+            {error, {bad_lease_config, ttl_ms, ~"30000"}},
+            gakudan_lease_server:start_link()
         )
     after
         clean()
@@ -114,28 +124,38 @@ claim_refusals() ->
         maps:remove(config, snapshot(~"lease-bad", idle)),
         snapshot(~"lease-good", idle)
     ],
-    Events = claim(Snapshots, fun() ->
-        ok = gakudan_registry:register(~"lease-stale", Stale, Stale, Stale, Stale),
-        ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck),
-        ok = gakudan_registry:register(~"lease-ended", Ended, Ended, Ended, Ended),
-        ok = gakudan_registry:register(~"lease-mine", Mine, Mine, Mine, Mine)
-    end),
+    Events = claim(
+        Snapshots,
+        fun() ->
+            ok = gakudan_registry:register(~"lease-stale", Stale, Stale, Stale, Stale),
+            ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck),
+            ok = gakudan_registry:register(~"lease-ended", Ended, Ended, Ended, Ended),
+            ok = gakudan_registry:register(~"lease-mine", Mine, Mine, Mine, Mine)
+        end,
+        fun() ->
+            %% The stuck copy outlived the claim's wait; once it stops, the
+            %% handover resumes it from the claimed snapshot.
+            Stuck ! stop,
+            receive
+                {succeeded, _, _, #{run_id := ~"lease-stuck"}} = E -> self() ! E
+            after 5000 -> error(no_handover)
+            end
+        end
+    ),
     ?assertNot(is_process_alive(Stale)),
     ?assert(is_process_alive(Mine)),
-    Stuck ! stop,
     Mine ! stop,
-    ?assertEqual([~"lease-stuck"], [Id || {released, Id} <- Events]),
+    ?assertEqual([], [Id || {released, Id} <- Events]),
     Failed = [Meta || {failed, _, #{system_time := T}, Meta} <- Events, is_integer(T)],
     ?assertEqual(
         [
             #{run_id => ~"lease-done", reason => snapshot_terminal},
-            #{run_id => ~"lease-stuck", reason => stale_run_alive},
             #{run_id => ~"lease-ended", reason => stale_run_finished}
         ],
         Failed
     ),
     ?assertEqual(
-        [~"lease-stale", ~"lease-good"],
+        [~"lease-stale", ~"lease-good", ~"lease-stuck"],
         [Id || {succeeded, _, _, #{run_id := Id}} <- Events]
     ),
     ?assertMatch([{claimed, _, #{count := 2}, _}], [E || {claimed, _, _, _} = E <- Events]),
@@ -159,9 +179,10 @@ claim_refusals() ->
     ).
 
 claim(Snapshots) ->
-    claim(Snapshots, fun() -> ok end).
+    claim(Snapshots, fun() -> ok end, fun() -> ok end).
 
-claim(Snapshots, Setup) ->
+%% `Then` runs once the claim has finished, before the app is stopped.
+claim(Snapshots, Setup, Then) ->
     clean(),
     process_flag(trap_exit, true),
     {ok, _} = application:ensure_all_started(gakudan),
@@ -199,6 +220,7 @@ claim(Snapshots, Setup) ->
             {'DOWN', Ref, process, Claimer, _} -> ok
         after 10_000 -> error(claim_hung)
         end,
+        Then(),
         drain([])
     after
         reap(Server),
