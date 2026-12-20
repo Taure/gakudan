@@ -98,6 +98,15 @@ append-only ledger by step id (ADR 0009) and steps are idempotent (ADR 0004).
 The layered defence is: lease for ownership, conditional write for fencing,
 idempotent replay for exactly-once side effects.
 
+`owner_id` changes only per boot, so the store cannot tell a stale copy of a
+run from a fresh claim by the same node. A claim only returns runs whose lease
+had lapsed, so a claimed run that is still live on the claiming node lost its
+lease without being fenced (its renew failed), and another owner may have
+moved it on since. The lease server stops that local copy through the
+lease-lost path, which never writes, and resumes the run from the claimed
+snapshot. A write the stale copy makes between the claim and its stop still
+lands; a per-claim epoch checked on every write would close that window.
+
 ### Where it runs
 
 A new supervised singleton, `gakudan_lease_server`, started under

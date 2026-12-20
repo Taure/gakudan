@@ -67,28 +67,42 @@ claim_resumes() ->
     ]).
 
 claim_refusals() ->
-    Running = spawn_link(fun() ->
+    Stale = spawn_link(fun() ->
+        receive
+            gakudan_lease_lost -> ok
+        end
+    end),
+    Stuck = spawn_link(fun() ->
         receive
             stop -> ok
         end
     end),
     Snapshots = [
         snapshot(~"lease-done", completed),
-        snapshot(~"lease-live", idle),
+        snapshot(~"lease-stale", idle),
+        snapshot(~"lease-stuck", idle),
         maps:remove(config, snapshot(~"lease-bad", idle)),
         snapshot(~"lease-good", idle)
     ],
     Events = claim(Snapshots, fun() ->
-        ok = gakudan_registry:register(~"lease-live", Running, Running, Running, Running)
+        ok = gakudan_registry:register(~"lease-stale", Stale, Stale, Stale, Stale),
+        ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck)
     end),
-    Running ! stop,
-    [{failed, _, #{system_time := T}, Meta}] = [E || {failed, _, _, _} = E <- Events],
-    ?assert(is_integer(T)),
-    ?assertEqual(#{run_id => ~"lease-done", reason => snapshot_terminal}, Meta),
-    ?assertMatch(
-        [{succeeded, _, _, #{run_id := ~"lease-good"}}], [E || {succeeded, _, _, _} = E <- Events]
+    Stuck ! stop,
+    ?assertNot(is_process_alive(Stale)),
+    Failed = [Meta || {failed, _, #{system_time := T}, Meta} <- Events, is_integer(T)],
+    ?assertEqual(
+        [
+            #{run_id => ~"lease-done", reason => snapshot_terminal},
+            #{run_id => ~"lease-stuck", reason => stale_run_alive}
+        ],
+        Failed
     ),
-    ?assertMatch([{claimed, _, #{count := 1}, _}], [E || {claimed, _, _, _} = E <- Events]),
+    ?assertEqual(
+        [~"lease-stale", ~"lease-good"],
+        [Id || {succeeded, _, _, #{run_id := Id}} <- Events]
+    ),
+    ?assertMatch([{claimed, _, #{count := 2}, _}], [E || {claimed, _, _, _} = E <- Events]),
     Logs = [M || {log, #{msg := {report, M}}} <- Events],
     ?assert(
         lists:any(

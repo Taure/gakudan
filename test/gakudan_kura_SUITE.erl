@@ -73,6 +73,7 @@ it is safe to run without Docker. Connection is overridable via
     lease_renew_holds/1,
     lease_release_frees/1,
     lease_owned_insert/1,
+    lease_reclaim_after_loss/1,
     ckpt_wrong_key_skips/1,
     claim_not_starved_by_large_junk/1,
     claim_read_budget/1,
@@ -145,6 +146,7 @@ all() ->
         lease_renew_holds,
         lease_release_frees,
         lease_owned_insert,
+        lease_reclaim_after_loss,
         ckpt_wrong_key_skips,
         claim_not_starved_by_large_junk,
         claim_read_budget,
@@ -1251,6 +1253,63 @@ lease_owned_insert(_Config) ->
         {ok, []},
         gakudan_checkpointer:claim_runs(H, ~"node-b", #{lease_ttl_ms => 60000, limit => 10})
     ).
+
+%% Node A loses its lease while its run stays alive in memory (its renew
+%% failed, so nothing fenced it). Node B claims the run, moves it on, then
+%% dies. A's claim sweep takes the run back under the same owner_id. The live
+%% copy on A predates B's progress, so it must not overwrite B's snapshot.
+lease_reclaim_after_loss(_Config) ->
+    persistent_term:erase({gakudan_lease, owner_id}),
+    application:set_env(gakudan, default_checkpointer, {gakudan_checkpointer_kura, ckpt_opts()}),
+    application:set_env(gakudan, lease, #{
+        enabled => true,
+        owner_id => ~"node-a",
+        ttl_ms => 1000,
+        renew_interval_ms => 600_000,
+        claim_interval_ms => 600_000
+    }),
+    try
+        {ok, _} = application:ensure_all_started(gakudan),
+        {ok, _Sup, RunId} = gakudan:start_run(#{
+            agents => [agent_a_mod],
+            router => {gakudan_router_round_robin, #{}},
+            llm => {gakudan_llm_stub, #{}}
+        }),
+        {ok, idle} = gakudan:status(RunId),
+        H = checkpointer(),
+        timer:sleep(2200),
+        {ok, [Claimed]} = gakudan_checkpointer:claim_runs(H, ~"node-b", #{
+            lease_ttl_ms => 60000, limit => 10
+        }),
+        ok = gakudan_checkpointer:save_snapshot(H, Claimed#{
+            turn => 7,
+            owner => ~"node-b",
+            lease_ttl_ms => 1,
+            updated_at => erlang:system_time(millisecond)
+        }),
+        timer:sleep(2200),
+        gakudan_lease_server ! claim,
+        ok = await_owner(RunId, ~"node-a", 50),
+        ok = gakudan:stop(RunId),
+        {ok, Final} = gakudan_checkpointer:load_snapshot(H, RunId),
+        ?assertEqual(completed, maps:get(status, Final)),
+        ?assertEqual(7, maps:get(turn, Final))
+    after
+        application:unset_env(gakudan, lease),
+        application:unset_env(gakudan, default_checkpointer),
+        persistent_term:erase({gakudan_lease, owner_id})
+    end.
+
+await_owner(_RunId, _Owner, 0) ->
+    ct:fail(never_reclaimed);
+await_owner(RunId, Owner, N) ->
+    case kura_db:query(?REPO, ~"SELECT owner_id FROM gakudan_runs WHERE run_id = $1", [RunId]) of
+        #{rows := [#{owner_id := Owner}]} ->
+            ok;
+        _ ->
+            timer:sleep(100),
+            await_owner(RunId, Owner, N - 1)
+    end.
 
 %%----------------------------------------------------------------------
 %% Claims under refusal (ADR 0027)

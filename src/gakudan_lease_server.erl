@@ -100,7 +100,7 @@ guarded(Snapshot) ->
 
 resume_claimed(#{run_id := RunId, config := Config} = Snapshot) ->
     maybe
-        {error, not_found} ?= gakudan_registry:lookup(RunId),
+        ok ?= stop_stale(RunId),
         ok ?= gakudan_checkpointer:resumable(Snapshot),
         {ok, _Sup, _RunId} ?= gakudan_runs_sup:resume_run(Config, Snapshot),
         telemetry:execute(
@@ -113,8 +113,6 @@ resume_claimed(#{run_id := RunId, config := Config} = Snapshot) ->
             }
         )
     else
-        {ok, _} ->
-            already_running;
         {error, Reason} ->
             ?LOG_WARNING(#{event => gakudan_lease_resume_failed, run_id => RunId, reason => Reason}),
             telemetry:execute(
@@ -123,6 +121,28 @@ resume_claimed(#{run_id := RunId, config := Config} = Snapshot) ->
                 #{run_id => RunId, reason => Reason}
             ),
             error
+    end.
+
+%% A claim only returns runs whose lease had lapsed or was never held. A copy
+%% of one still live here lost its lease without being fenced, and another
+%% owner may have moved the run on since. Stop it through the lease-lost path,
+%% which never writes, so the run resumes from the claimed snapshot instead.
+%% Residual: a write the stale copy makes between the claim and its stop
+%% still lands. See ADR 0023.
+stop_stale(RunId) ->
+    case gakudan_registry:lookup(RunId) of
+        {error, not_found} ->
+            ok;
+        {ok, #{run_sup := Sup, run_statem := Statem}} ->
+            ?LOG_WARNING(#{event => gakudan_lease_stale_run, run_id => RunId}),
+            Ref = monitor(process, Sup),
+            Statem ! gakudan_lease_lost,
+            receive
+                {'DOWN', Ref, process, Sup, _} -> ok
+            after 5000 ->
+                demonitor(Ref, [flush]),
+                {error, stale_run_alive}
+            end
     end.
 
 do_renew(#{owner := OwnerId}) ->
