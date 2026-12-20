@@ -85,10 +85,10 @@ A slow or partitioned owner whose lease expires can have its run claimed by a
 second node while the first still believes it owns it. To prevent two live
 copies diverging, **every snapshot write is ownership-conditional** when
 leasing is on. `run_snapshot()` gains an optional `owner => binary()` field;
-the kura backend writes with
-`UPDATE ... WHERE run_id = ? AND owner_id = ? AND lease_expires_at > now()`.
-Zero rows affected means the lease was lost, so `save_snapshot/2` returns the
-new `{error, lease_lost}`. The run statem treats `lease_lost` as a fence: it
+the kura backend locks the run row `FOR UPDATE` and refuses the write when
+the row is owned by another node, so `save_snapshot/2` returns the new
+`{error, lease_lost}`. Expiry is not checked: an owner whose lease lapsed can
+still write while no other node has claimed the run. The run statem treats `lease_lost` as a fence: it
 stops the run locally **without** marking it failed in the store (another node
 owns it now) and emits telemetry.
 
@@ -100,12 +100,28 @@ idempotent replay for exactly-once side effects.
 
 `owner_id` changes only per boot, so the store cannot tell a stale copy of a
 run from a fresh claim by the same node. A claim only returns runs whose lease
-had lapsed, so a claimed run that is still live on the claiming node lost its
-lease without being fenced (its renew failed), and another owner may have
-moved it on since. The lease server stops that local copy through the
-lease-lost path, which never writes, and resumes the run from the claimed
-snapshot. A write the stale copy makes between the claim and its stop still
-lands; a per-claim epoch checked on every write would close that window.
+lapsed, and each claimed snapshot carries `prior_owner`, the row's owner
+before the claim. When the claimed run is still live on the claiming node:
+
+- If `prior_owner` is this node, no other node took the run in between (an
+  owned write refuses a non-owner), so the live copy is current and keeps
+  running. Its renew was only late.
+- Otherwise another owner may have moved the run on. The lease server stops
+  the local copy through the lease-lost path, which never writes, re-reads the
+  row and resumes the run from the claimed snapshot only if it is still
+  active. If the copy does not stop within 5 s, the lease is released for the
+  next sweep. A backend that does not set `prior_owner` gets this branch.
+
+Nothing renews a claimed run until it is registered, so the lease server
+renews each one just before resuming it and skips a run another node has
+taken meanwhile.
+
+Residual: a stale copy keeps running until it handles the lease-lost signal,
+which is later the further down the claim batch it is. Its snapshot writes in
+that window are replaced by the resumed copy's next save, but its LLM step and
+tool-result rows stay in the ledger (they carry no owner check) and become the
+history the resumed copy replays, on top of any external side effects. A
+per-claim epoch checked on every write would close the window.
 
 ### Where it runs
 
@@ -129,6 +145,10 @@ today.
     claim_batch => 50
 }}
 ```
+
+`renew_interval_ms` must be below `ttl_ms`; otherwise `gakudan_lease_server`
+refuses to start with `{bad_lease_config, renew_interval_not_below_ttl}`, since
+every lease would lapse between renews.
 
 ### Schema + telemetry
 

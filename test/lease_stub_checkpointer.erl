@@ -4,7 +4,9 @@
 %% Test double for gakudan_lease_server. With `claim => block`, claim_runs/3
 %% reports itself and blocks until released, so a test can show renews are
 %% not queued behind a slow claim. With `claim => {return, Snapshots}` it
-%% reports itself and returns them. renew_leases/4 reports each call.
+%% reports itself and returns them, and load_snapshot/2 serves them back
+%% (with `stored_status` as the status, when a snapshot carries one).
+%% renew_leases/4 and release_run/3 report each call.
 
 -behaviour(gakudan_checkpointer).
 
@@ -19,7 +21,8 @@
     save_tool_result/2,
     load_tool_result/3,
     claim_runs/3,
-    renew_leases/4
+    renew_leases/4,
+    release_run/3
 ]).
 
 init(#{report := Pid} = Opts) -> {ok, #{report => Pid, claim => maps:get(claim, Opts, block)}}.
@@ -40,7 +43,18 @@ renew_leases(#{report := Pid}, _OwnerId, RunIds, _Ttl) ->
 
 save_snapshot(_State, _Snapshot) -> ok.
 
-load_snapshot(_State, _RunId) -> {error, not_found}.
+load_snapshot(#{claim := {return, Snapshots}}, RunId) ->
+    case [S || #{run_id := Id} = S <- Snapshots, Id =:= RunId] of
+        [#{stored_status := Stored} = Snapshot | _] -> {ok, Snapshot#{status := Stored}};
+        [Snapshot | _] -> {ok, Snapshot};
+        [] -> {error, not_found}
+    end;
+load_snapshot(_State, _RunId) ->
+    {error, not_found}.
+
+release_run(#{report := Pid}, _OwnerId, RunId) ->
+    Pid ! {released, RunId},
+    ok.
 
 list_active(_State) -> {ok, []}.
 

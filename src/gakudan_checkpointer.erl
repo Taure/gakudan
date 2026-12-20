@@ -74,6 +74,7 @@ again.
     fanout => undefined | #{base := non_neg_integer(), agents := [atom()]},
     forked_from => #{run_id := gakudan:run_id(), step_id := binary()},
     owner => owner_id(),
+    prior_owner => owner_id() | undefined,
     lease_ttl_ms => pos_integer(),
     updated_at := integer()
 }.
@@ -119,6 +120,9 @@ again.
 %% Optional, for horizontal scale-out (ADR 0023). A backend that does not
 %% implement these supports single-node operation only; the lease wrappers
 %% below return `{error, not_supported}`.
+%% claim_runs/3 sets `prior_owner` on each snapshot to the row's owner before
+%% the claim. Without it, a run still live on the claiming node is treated as
+%% stale and restarted from the claimed snapshot.
 -callback claim_runs(state(), owner_id(), claim_opts()) ->
     {ok, [run_snapshot()]} | {error, term()}.
 -callback renew_leases(state(), owner_id(), [gakudan:run_id()], LeaseTtlMs :: pos_integer()) ->

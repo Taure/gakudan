@@ -12,6 +12,9 @@ claim_resumes_test_() ->
 claim_refusals_test_() ->
     {spawn, {timeout, 30, ?_test(claim_refusals())}}.
 
+bad_config_test_() ->
+    {spawn, ?_test(bad_config())}.
+
 renew_not_blocked() ->
     clean(),
     process_flag(trap_exit, true),
@@ -56,6 +59,21 @@ renew_not_blocked() ->
         clean()
     end.
 
+bad_config() ->
+    clean(),
+    process_flag(trap_exit, true),
+    application:set_env(gakudan, lease, #{
+        enabled => true, ttl_ms => 1000, renew_interval_ms => 1000, owner_id => ~"node-t"
+    }),
+    try
+        ?assertEqual(
+            {error, {bad_lease_config, renew_interval_not_below_ttl}},
+            gakudan_lease_server:start_link()
+        )
+    after
+        clean()
+    end.
+
 claim_resumes() ->
     Events = claim([snapshot(~"lease-ok", idle)]),
     [{succeeded, _, #{system_time := T}, Meta}] = [E || {succeeded, _, _, _} = E <- Events],
@@ -77,24 +95,42 @@ claim_refusals() ->
             stop -> ok
         end
     end),
+    Ended = spawn_link(fun() ->
+        receive
+            gakudan_lease_lost -> ok
+        end
+    end),
+    Mine = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
     Snapshots = [
         snapshot(~"lease-done", completed),
-        snapshot(~"lease-stale", idle),
-        snapshot(~"lease-stuck", idle),
+        (snapshot(~"lease-stale", idle))#{prior_owner => ~"node-o"},
+        (snapshot(~"lease-stuck", idle))#{prior_owner => ~"node-o"},
+        (snapshot(~"lease-ended", idle))#{prior_owner => ~"node-o", stored_status => completed},
+        (snapshot(~"lease-mine", idle))#{prior_owner => ~"node-t"},
         maps:remove(config, snapshot(~"lease-bad", idle)),
         snapshot(~"lease-good", idle)
     ],
     Events = claim(Snapshots, fun() ->
         ok = gakudan_registry:register(~"lease-stale", Stale, Stale, Stale, Stale),
-        ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck)
+        ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck),
+        ok = gakudan_registry:register(~"lease-ended", Ended, Ended, Ended, Ended),
+        ok = gakudan_registry:register(~"lease-mine", Mine, Mine, Mine, Mine)
     end),
-    Stuck ! stop,
     ?assertNot(is_process_alive(Stale)),
+    ?assert(is_process_alive(Mine)),
+    Stuck ! stop,
+    Mine ! stop,
+    ?assertEqual([~"lease-stuck"], [Id || {released, Id} <- Events]),
     Failed = [Meta || {failed, _, #{system_time := T}, Meta} <- Events, is_integer(T)],
     ?assertEqual(
         [
             #{run_id => ~"lease-done", reason => snapshot_terminal},
-            #{run_id => ~"lease-stuck", reason => stale_run_alive}
+            #{run_id => ~"lease-stuck", reason => stale_run_alive},
+            #{run_id => ~"lease-ended", reason => stale_run_finished}
         ],
         Failed
     ),
@@ -131,6 +167,7 @@ claim(Snapshots, Setup) ->
     {ok, _} = application:ensure_all_started(gakudan),
     application:set_env(gakudan, lease, #{
         enabled => true,
+        ttl_ms => 120_000,
         renew_interval_ms => 60_000,
         claim_interval_ms => 60_000,
         owner_id => ~"node-t"
@@ -198,6 +235,8 @@ drain(Acc) ->
         {Kind, _, _, _} = E when Kind =:= succeeded; Kind =:= failed; Kind =:= claimed ->
             drain([E | Acc]);
         {log, _} = E ->
+            drain([E | Acc]);
+        {released, _} = E ->
             drain([E | Acc])
     after 200 -> lists:reverse(Acc)
     end.
