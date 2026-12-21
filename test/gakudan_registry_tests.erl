@@ -8,7 +8,7 @@ own_unregister_test_() ->
     {spawn, ?_test(own_unregister())}.
 
 late_reap() ->
-    {ok, Registry} = gakudan_registry:start_link(),
+    {ok, Registry} = fresh_registry(),
     OldSup = idle(),
     OldStatem = spawn(fun() ->
         receive
@@ -36,7 +36,7 @@ late_reap() ->
 
 %% A statem's own unregister removes its entry, before the supervisor is reaped.
 own_unregister() ->
-    {ok, Registry} = gakudan_registry:start_link(),
+    {ok, Registry} = fresh_registry(),
     Sup = idle(),
     ok = gakudan_registry:register(~"run-u", Sup, self(), Sup, Sup),
     try
@@ -49,6 +49,22 @@ own_unregister() ->
         unlink(Registry),
         exit(Registry, kill)
     end.
+
+%% Another module's test cut short can leave the app or a registry running.
+fresh_registry() ->
+    _ = application:stop(gakudan),
+    case whereis(gakudan_registry) of
+        undefined ->
+            ok;
+        Old ->
+            unlink(Old),
+            Ref = monitor(process, Old),
+            exit(Old, kill),
+            receive
+                {'DOWN', Ref, process, Old, _} -> ok
+            end
+    end,
+    gakudan_registry:start_link().
 
 %% Wait until the registry has handled its own DOWN for the pid.
 kill(Pid) ->

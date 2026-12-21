@@ -186,26 +186,26 @@ restarted_statem() ->
         end
     end),
     Dead = spawn(fun() -> ok end),
+    Restart = spawn_link(fun() ->
+        receive
+            {log, #{msg := {report, #{event := gakudan_lease_stale_run}}}} ->
+                ok = gakudan_registry:register(~"lease-r", Sup, Sup, Sup, Sup)
+        end
+    end),
     Events = claim(
         [(snapshot(~"lease-r", idle))#{prior_owner => ~"node-o"}],
         fun() ->
-            Restart = spawn_link(fun() ->
-                receive
-                    {log, #{msg := {report, #{event := gakudan_lease_stale_run}}}} ->
-                        ok = gakudan_registry:register(~"lease-r", Sup, Sup, Sup, Sup)
-                end
-            end),
             ok = logger:add_handler(restart_watch, ?MODULE, #{config => #{report => Restart}}),
             ok = gakudan_registry:register(~"lease-r", Sup, Dead, Sup, Sup)
         end,
         fun() ->
-            _ = logger:remove_handler(restart_watch),
             receive
                 {succeeded, _, _, #{run_id := ~"lease-r"}} = E -> self() ! E
             after 5000 -> error(not_resumed)
             end
         end
     ),
+    reap(Restart),
     ?assertNot(is_process_alive(Sup)),
     ?assertMatch([_], [E || {succeeded, _, _, _} = E <- Events]).
 
@@ -872,6 +872,7 @@ drain(Acc) ->
 %% one a registered name, a handler or a running app.
 clean() ->
     _ = logger:remove_handler(?MODULE),
+    _ = logger:remove_handler(restart_watch),
     [telemetry:detach(Id) || #{id := {?MODULE, _} = Id} <- telemetry:list_handlers([gakudan])],
     _ = application:stop(gakudan),
     [reap(whereis(Name)) || Name <- [gakudan_lease_server, gakudan_registry]],
