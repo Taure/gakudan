@@ -1311,7 +1311,7 @@ lease_handover_after_slow_stop(_Config) ->
     ok = await_handover(RunId, 50),
     ok = gakudan_checkpointer:save_snapshot(H, Claimed#{
         turn => 0,
-        owner => ~"node-a",
+        owner => gakudan_lease:owner_id(),
         lease_ttl_ms => 600_000,
         updated_at => erlang:system_time(millisecond)
     }),
@@ -1379,7 +1379,7 @@ await_lease(RunId, N) ->
             [RunId]
         )
     of
-        #{rows := [#{owner_id := ~"node-a"}]} -> ok;
+        #{rows := [#{owner_id := <<"node-a-", _/binary>>}]} -> ok;
         _ -> retry(fun() -> await_lease(RunId, N - 1) end)
     end.
 

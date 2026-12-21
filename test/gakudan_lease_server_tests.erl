@@ -82,6 +82,45 @@ terminate_test_() ->
 sensitive_test_() ->
     {spawn, ?_test(sensitive())}.
 
+owner_id_test_() ->
+    {spawn, ?_test(owner_id())}.
+
+%% The id ends in a random per-VM token, so two VMs never share one.
+owner_id() ->
+    Saved = persistent_term:get({gakudan_lease, owner_id}, undefined),
+    Fresh = fun(Lease) ->
+        application:set_env(gakudan, lease, Lease),
+        _ = persistent_term:erase({gakudan_lease, owner_id}),
+        gakudan_lease:owner_id()
+    end,
+    Node = atom_to_binary(node()),
+    try
+        <<"node-a-", Token:32/binary>> = A = Fresh(#{enabled => true, owner_id => ~"node-a"}),
+        ?assertEqual(Token, binary:encode_hex(binary:decode_hex(Token), lowercase)),
+        ?assertEqual(A, gakudan_lease:owner_id()),
+        ?assertNotEqual(A, Fresh(#{enabled => true, owner_id => ~"node-a"})),
+        ?assertMatch(<<Node:(byte_size(Node))/binary, "-", _:32/binary>>, Fresh(#{})),
+        ?assertMatch(
+            <<Node:(byte_size(Node))/binary, "-", _:32/binary>>, Fresh(#{owner_id => "node-a"})
+        )
+    after
+        application:unset_env(gakudan, lease),
+        case Saved of
+            undefined -> persistent_term:erase({gakudan_lease, owner_id});
+            _ -> persistent_term:put({gakudan_lease, owner_id}, Saved)
+        end
+    end.
+
+%% A handover whose snapshot has no run id is dropped, not a server crash.
+nameless_handover_test() ->
+    {ok, _} = application:ensure_all_started(telemetry),
+    Ref = make_ref(),
+    State = #{waiting => #{Ref => {#{}, undefined}}, ready => []},
+    ?assertEqual(
+        {noreply, State#{waiting := #{}}},
+        gakudan_lease_server:handle_info({handover_timeout, Ref}, State)
+    ).
+
 %% Messages for a handover that is no longer queued are ignored.
 stray_handover_messages_test() ->
     State = #{waiting => #{}, ready => [], claimer => self(), claim_due => false},
@@ -198,6 +237,19 @@ bad_config() ->
             {error, {bad_lease_config, renew_interval_ms, 1 bsl 32}},
             Refused(#{enabled => true, renew_interval_ms => 1 bsl 32})
         ),
+        ?assertEqual(
+            {error, {bad_lease_config, owner_id, "node-a"}},
+            Refused(#{enabled => true, owner_id => "node-a"})
+        ),
+        ?assertEqual(
+            {error, {bad_lease_config, owner_id, <<>>}},
+            Refused(#{enabled => true, owner_id => <<>>})
+        ),
+        ?assertMatch(
+            {error, {bad_lease_config, owner_id, _}},
+            Refused(#{enabled => true, owner_id => binary:copy(~"a", 201)})
+        ),
+        ?assertEqual(ok, Refused(#{enabled => true, owner_id => binary:copy(~"a", 200)})),
         ?assertEqual(ok, Refused(#{enabled => false, ttl_ms => ~"30000"})),
         application:set_env(gakudan, lease, #{enabled => true, claim_batch => 0}),
         ?assertMatch({error, _}, application:ensure_all_started(gakudan)),
@@ -413,7 +465,8 @@ claim_resumes() ->
     [{succeeded, _, #{system_time := T}, Meta}] = [E || {succeeded, _, _, _} = E <- Events],
     ?assert(is_integer(T)),
     ?assertEqual(#{run_id => ~"lease-ok", turn => 3, last_step => 2}, Meta),
-    ?assertMatch([{claimed, _, #{count := 1}, #{owner_id := ~"node-t"}}], [
+    Owner = gakudan_lease:owner_id(),
+    ?assertMatch([{claimed, _, #{count := 1}, #{owner_id := Owner}}], [
         E
      || {claimed, _, _, _} = E <- Events
     ]).
@@ -444,7 +497,7 @@ claim_refusals() ->
         (snapshot(~"lease-stale", idle))#{prior_owner => ~"node-o"},
         (snapshot(~"lease-stuck", idle))#{prior_owner => ~"node-o"},
         (snapshot(~"lease-ended", idle))#{prior_owner => ~"node-o", stored_status => completed},
-        (snapshot(~"lease-mine", idle))#{prior_owner => ~"node-t"},
+        (snapshot(~"lease-mine", idle))#{prior_owner => gakudan_lease:owner_id()},
         maps:remove(config, snapshot(~"lease-bad", idle)),
         snapshot(~"lease-good", idle)
     ],

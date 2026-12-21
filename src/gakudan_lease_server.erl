@@ -244,7 +244,10 @@ resume(#{run_id := RunId, config := Config} = Snapshot, Handle, OwnerId) ->
         {error, _} = Err -> failed(Snapshot, Err)
     end.
 
-failed(#{run_id := RunId}, {error, Reason}) ->
+%% A snapshot without a run id must not crash the server: the stack would
+%% carry it into the crash report.
+failed(Snapshot, {error, Reason}) ->
+    RunId = maps:get(run_id, Snapshot, undefined),
     ?LOG_WARNING(#{event => gakudan_lease_resume_failed, run_id => RunId, reason => Reason}),
     telemetry:execute(
         [gakudan, resume, failed],

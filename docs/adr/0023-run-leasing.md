@@ -42,8 +42,12 @@ off by default; single-node deployments are unchanged.
 
 ### Ownership model
 
-- Each node has a stable `owner_id` (default `node()` plus a per-boot token, so
-  a restarted VM never matches a pre-crash lease). Configurable.
+- Each VM has an `owner_id`: a readable prefix (`node()` unless configured)
+  plus 16 random bytes drawn once per VM. The token is random, not a counter:
+  `erlang:unique_integer/1` returns the same value in every fresh VM, so nodes
+  without distribution (all `nonode@nohost`) and a restarted VM would share an
+  id and pass each other's owner checks. A configured `owner_id` is only the
+  prefix, so it cannot make two VMs share an id either.
 - A run row gains two nullable columns: `owner_id` and `lease_expires_at`.
   Nullable keeps the migration a safe alter and leaves existing single-node
   rows claimable (NULL owner).
@@ -153,7 +157,7 @@ today.
 ```erlang
 {lease, #{
     enabled => true,
-    owner_id => ~"node-a",        % default: node() + boot token
+    owner_id => ~"node-a",        % id prefix; default: node()
     ttl_ms => 30000,
     renew_interval_ms => 10000,
     claim_interval_ms => 15000,
@@ -163,7 +167,9 @@ today.
 ```
 
 The intervals, the TTL, the batch and `stop_wait_ms` must be positive
-integers no larger than 2^32 - 1 (the longest timer the VM accepts).
+integers no larger than 2^32 - 1 (the longest timer the VM accepts), and
+`owner_id` a non-empty binary of at most 200 bytes, leaving room for the
+token in the 255-character column.
 `renew_interval_ms` must be below `ttl_ms`, or every lease lapses between
 renews, and so must `stop_wait_ms`, or the rest of a claim batch lapses while
 the claim waits on one stale copy. When leasing is enabled, the `gakudan`
