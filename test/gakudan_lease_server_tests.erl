@@ -28,13 +28,23 @@ format_status_test() ->
     Status = gakudan_lease_server:format_status(#{
         message => {handover, self(), Snap},
         state => State,
-        log => [{in, {handover, self(), Snap}}, {noreply, State}, {in, renew}]
+        log => [
+            {in, {handover, self(), Snap}},
+            {noreply, State},
+            {out, {error, unknown_call}, self(), State},
+            {in, renew}
+        ]
     }),
     ?assertEqual(
         #{
             message => {handover, self(), ~"lease-x"},
             state => Redacted,
-            log => [{in, {handover, self(), ~"lease-x"}}, {noreply, Redacted}, {in, renew}]
+            log => [
+                {in, {handover, self(), ~"lease-x"}},
+                {noreply, Redacted},
+                {out, {error, unknown_call}, self(), Redacted},
+                {in, renew}
+            ]
         },
         Status
     ).
@@ -117,6 +127,16 @@ bad_config() ->
             Refused(#{enabled => true, ttl_ms => ~"30000"})
         ),
         ?assertEqual({error, {bad_lease_config, lease, on}}, Refused(on)),
+        ?assertEqual(
+            {error, {bad_lease_config, stop_wait_not_below_ttl}},
+            Refused(#{
+                enabled => true, ttl_ms => 1000, renew_interval_ms => 100, stop_wait_ms => 1000
+            })
+        ),
+        ?assertEqual(
+            {error, {bad_lease_config, renew_interval_ms, 1 bsl 32}},
+            Refused(#{enabled => true, renew_interval_ms => 1 bsl 32})
+        ),
         ?assertEqual(ok, Refused(#{enabled => false, ttl_ms => ~"30000"})),
         application:set_env(gakudan, lease, #{enabled => true, claim_batch => 0}),
         ?assertMatch({error, _}, application:ensure_all_started(gakudan)),
@@ -160,6 +180,7 @@ frozen_config() ->
         ?assert(gakudan_lease:enabled()),
         ?assertEqual(5000, gakudan_lease:ttl_ms()),
         ?assertEqual(20, gakudan_lease:renew_interval_ms()),
+        ?assertEqual(2500, gakudan_lease:stop_wait_ms()),
         application:set_env(gakudan, lease, on),
         reap(Server),
         {ok, Restarted} = gakudan_lease_server:start_link(),
@@ -262,7 +283,7 @@ handover_timeout() ->
     ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]).
 
 %% A queued handover that cannot be resumed is dropped, and its run id logged:
-%% once when the checkpointer is gone, once when the server stops.
+%% once when the checkpointer cannot start, once when the server stops.
 handover_dropped() ->
     Stuck = spawn_link(fun() ->
         receive
@@ -284,7 +305,8 @@ handover_dropped() ->
             ok = gakudan_registry:register(~"lease-waiting", Waiting, Waiting, Waiting, Waiting)
         end,
         fun() ->
-            application:unset_env(gakudan, default_checkpointer),
+            %% A checkpointer whose init raises.
+            application:set_env(gakudan, default_checkpointer, {lease_stub_checkpointer, #{}}),
             Stuck ! stop,
             receive
                 {log, #{msg := {report, #{event := gakudan_lease_handover_dropped}}}} = E ->
@@ -432,7 +454,7 @@ claim(Snapshots, Setup, Then) ->
         ttl_ms => 120_000,
         renew_interval_ms => 60_000,
         claim_interval_ms => 60_000,
-        stop_wait_ms => 100,
+        stop_wait_ms => 1000,
         owner_id => ~"node-t"
     }),
     application:set_env(

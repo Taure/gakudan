@@ -14,15 +14,17 @@ as before.
     renew_interval_ms => 10000,
     claim_interval_ms => 15000,
     claim_batch => 50,
-    stop_wait_ms => 5000          % wait for a stale local copy to stop
+    stop_wait_ms => 5000          % wait for a stale local copy to stop;
+                                  % default: 5000, or ttl_ms / 2 if shorter
 }}
 ```
 
 Each interval, the TTL, the batch and `stop_wait_ms` must be positive
-integers, and `renew_interval_ms` must be below `ttl_ms`; otherwise the
-`gakudan` application refuses to start with `{bad_lease_config, ...}`.
-The values are read once, when the application starts, so a later change
-to the env takes effect only on the next application start.
+integers no larger than 2^32 - 1, and `renew_interval_ms` and
+`stop_wait_ms` must be below `ttl_ms`; otherwise the `gakudan` application
+refuses to start with `{bad_lease_config, ...}`. The values are read once,
+when the application starts, so a later change to the env takes effect only
+on the next application start.
 
 `owner_id` identifies this node across the shared store. Configure a stable
 value per node for production; the default combines `node()` with a per-boot
@@ -92,21 +94,30 @@ setting(Key) ->
     maps:get(Key, Settings).
 
 settings(#{enabled := true} = Config) ->
-    Settings = #{Key => read(Config, Key) || Key := _ <- defaults()},
+    Settings = stop_wait(Config, #{Key => read(Config, Key) || Key := _ <- defaults()}),
     case Settings of
-        #{renew_interval_ms := Renew, ttl_ms := Ttl} when Renew < Ttl ->
-            Settings#{enabled => true};
+        #{renew_interval_ms := Renew, ttl_ms := Ttl} when Renew >= Ttl ->
+            error({bad_lease_config, renew_interval_not_below_ttl});
+        #{stop_wait_ms := Wait, ttl_ms := Ttl} when Wait >= Ttl ->
+            error({bad_lease_config, stop_wait_not_below_ttl});
         _ ->
-            error({bad_lease_config, renew_interval_not_below_ttl})
+            Settings#{enabled => true}
     end;
 settings(Config) when is_map(Config) ->
     (defaults())#{enabled => false};
 settings(Config) ->
     error({bad_lease_config, lease, Config}).
 
+%% Unless configured, the stop wait fits inside a short TTL.
+stop_wait(#{stop_wait_ms := _}, Settings) ->
+    Settings;
+stop_wait(_Config, #{ttl_ms := Ttl, stop_wait_ms := Wait} = Settings) ->
+    Settings#{stop_wait_ms := min(Wait, Ttl div 2)}.
+
+%% The cap is the longest timeout `erlang:send_after/3` accepts.
 read(Config, Key) ->
     case maps:get(Key, Config, maps:get(Key, defaults())) of
-        N when is_integer(N), N > 0 -> N;
+        N when is_integer(N), N > 0, N =< 16#FFFFFFFF -> N;
         Bad -> error({bad_lease_config, Key, Bad})
     end.
 

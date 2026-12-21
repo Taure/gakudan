@@ -118,7 +118,7 @@ before the claim. When the claimed run is still live on the claiming node:
   same re-read and resume. The copy stays registered meanwhile, so this node
   keeps renewing the lease and no other node takes the run. A backend that
   does not set `prior_owner` gets this branch. The wait before the handover
-  is `stop_wait_ms` (default 5000).
+  is `stop_wait_ms` (default 5000, or half the TTL if that is shorter).
 
 Nothing renews a claimed run until it is registered, so the lease server
 renews each one just before resuming it and skips a run another node has
@@ -163,11 +163,14 @@ today.
 ```
 
 The intervals, the TTL, the batch and `stop_wait_ms` must be positive
-integers, and `renew_interval_ms` must be below `ttl_ms` (otherwise every
-lease lapses between renews). When leasing is enabled, the `gakudan` application refuses
-to start on a bad value with `{bad_lease_config, Key, Value}` or
-`{bad_lease_config, renew_interval_not_below_ttl}`; a `lease` env that is
-not a map gives `{bad_lease_config, lease, Value}`. The settings, `enabled`
+integers no larger than 2^32 - 1 (the longest timer the VM accepts).
+`renew_interval_ms` must be below `ttl_ms`, or every lease lapses between
+renews, and so must `stop_wait_ms`, or the rest of a claim batch lapses while
+the claim waits on one stale copy. When leasing is enabled, the `gakudan`
+application refuses to start on a bad value with `{bad_lease_config, Key,
+Value}`, `{bad_lease_config, renew_interval_not_below_ttl}` or
+`{bad_lease_config, stop_wait_not_below_ttl}`; a `lease` env that is not a
+map gives `{bad_lease_config, lease, Value}`. The settings, `enabled`
 included, are validated and kept once per application start, so a value set
 at runtime reaches neither the lease server (even when it restarts) nor the
 runs; a change takes effect on the next application start.

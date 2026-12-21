@@ -31,16 +31,21 @@ late_reap() ->
         exit(Registry, kill)
     end.
 
-%% The registry gets its own DOWN. Our sync call usually lands after it; the
-%% assertions that follow depend on that.
+%% Wait until the registry has handled its own DOWN for the pid.
 kill(Pid) ->
-    Ref = monitor(process, Pid),
     exit(Pid, kill),
-    receive
-        {'DOWN', Ref, process, Pid, _} -> ok
-    end,
-    _ = gakudan_registry:stash_count(),
-    ok.
+    reaped(Pid, 50).
+
+reaped(_Pid, 0) ->
+    error(not_reaped);
+reaped(Pid, N) ->
+    case maps:is_key(Pid, sys:get_state(gakudan_registry)) of
+        false ->
+            ok;
+        true ->
+            timer:sleep(10),
+            reaped(Pid, N - 1)
+    end.
 
 idle() ->
     spawn(fun() ->

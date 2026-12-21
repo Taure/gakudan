@@ -117,6 +117,7 @@ redact(_Key, Value) ->
 %% Events in the sys debug log, kept when `sys:log/2` is on.
 redact_event({in, Msg}) -> {in, redact(message, Msg)};
 redact_event({noreply, State}) -> {noreply, redact(state, State)};
+redact_event({out, Reply, To, State}) -> {out, Reply, To, redact(state, State)};
 redact_event(Event) -> Event.
 
 queued(Waiting, Ready) ->
@@ -351,11 +352,20 @@ with_handle(Fun) ->
         undefined ->
             no_checkpointer;
         {Mod, Opts} ->
-            case gakudan_checkpointer:init(Mod, Opts) of
+            case init_checkpointer(Mod, Opts) of
                 {ok, Handle} ->
                     Fun(Handle);
                 {error, Reason} ->
                     ?LOG_ERROR(#{event => gakudan_lease_init_failed, reason => Reason}),
                     no_checkpointer
             end
+    end.
+
+%% A backend whose init raises takes the same path as one that returns an
+%% error. Only the class is kept: the reason can hold the options.
+init_checkpointer(Mod, Opts) ->
+    try
+        gakudan_checkpointer:init(Mod, Opts)
+    catch
+        Class:_ -> {error, {init_crashed, Class}}
     end.

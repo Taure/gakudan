@@ -471,7 +471,7 @@ Postgres-class backend - it relies on `FOR UPDATE SKIP LOCKED`):
         renew_interval_ms => 10000,
         claim_interval_ms => 15000,
         claim_batch => 50,
-        stop_wait_ms => 5000
+        stop_wait_ms => 5000          % wait for a stale local copy to stop
     }}
 ]}.
 ```
