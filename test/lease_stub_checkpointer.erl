@@ -7,6 +7,7 @@
 %% reports itself and returns them, and load_snapshot/2 serves them back
 %% (with `stored_status` as the status, when a snapshot carries one).
 %% renew_leases/4 reports each call, and with `renew => none` holds nothing.
+%% `claim`, `renew` and `load` each take `{error, Reason}` to fail that call.
 
 -behaviour(gakudan_checkpointer).
 
@@ -28,12 +29,16 @@ init(#{report := Pid} = Opts) ->
     {ok, #{
         report => Pid,
         claim => maps:get(claim, Opts, block),
-        renew => maps:get(renew, Opts, all)
+        renew => maps:get(renew, Opts, all),
+        load => maps:get(load, Opts, stored)
     }}.
 
 claim_runs(#{report := Pid, claim := {return, Snapshots}}, _OwnerId, _Opts) ->
     Pid ! {claiming, self()},
     {ok, Snapshots};
+claim_runs(#{report := Pid, claim := {error, _} = Err}, _OwnerId, _Opts) ->
+    Pid ! {claiming, self()},
+    Err;
 claim_runs(#{report := Pid}, _OwnerId, _Opts) ->
     Pid ! {claiming, self()},
     receive
@@ -45,11 +50,14 @@ renew_leases(#{report := Pid, renew := Renew}, _OwnerId, RunIds, _Ttl) ->
     Pid ! renewed,
     case Renew of
         all -> {ok, RunIds};
-        none -> {ok, []}
+        none -> {ok, []};
+        {error, _} = Err -> Err
     end.
 
 save_snapshot(_State, _Snapshot) -> ok.
 
+load_snapshot(#{load := {error, _} = Err}, _RunId) ->
+    Err;
 load_snapshot(#{claim := {return, Snapshots}}, RunId) ->
     case [S || #{run_id := Id} = S <- Snapshots, Id =:= RunId] of
         [#{stored_status := Stored} = Snapshot | _] -> {ok, Snapshot#{status := Stored}};

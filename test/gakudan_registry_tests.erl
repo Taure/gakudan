@@ -4,6 +4,9 @@
 late_reap_test_() ->
     {spawn, ?_test(late_reap())}.
 
+own_unregister_test_() ->
+    {spawn, ?_test(own_unregister())}.
+
 late_reap() ->
     {ok, Registry} = gakudan_registry:start_link(),
     OldSup = idle(),
@@ -27,6 +30,22 @@ late_reap() ->
         kill(NewSup),
         ?assertEqual({error, not_found}, gakudan_registry:lookup(~"run-r"))
     after
+        unlink(Registry),
+        exit(Registry, kill)
+    end.
+
+%% A statem's own unregister removes its entry, before the supervisor is reaped.
+own_unregister() ->
+    {ok, Registry} = gakudan_registry:start_link(),
+    Sup = idle(),
+    ok = gakudan_registry:register(~"run-u", Sup, self(), Sup, Sup),
+    try
+        ok = gakudan_registry:unregister(~"run-u"),
+        _ = sys:get_state(gakudan_registry),
+        ?assertEqual({error, not_found}, gakudan_registry:lookup(~"run-u")),
+        ?assert(is_process_alive(Sup))
+    after
+        Sup ! stop,
         unlink(Registry),
         exit(Registry, kill)
     end.

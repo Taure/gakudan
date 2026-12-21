@@ -61,6 +61,67 @@ handover_dropped_test_() ->
 lease_taken_test_() ->
     {spawn, {timeout, 30, ?_test(lease_taken())}}.
 
+claim_errors_test_() ->
+    {spawn, {timeout, 30, ?_test(claim_errors())}}.
+
+claim_unsupported_test_() ->
+    {spawn, {timeout, 30, ?_test(claim_unsupported())}}.
+
+hold_failed_test_() ->
+    {spawn, {timeout, 30, ?_test(hold_failed())}}.
+
+reload_failed_test_() ->
+    {spawn, {timeout, 30, ?_test(reload_failed())}}.
+
+handover_finished_test_() ->
+    {spawn, {timeout, 30, ?_test(handover_finished())}}.
+
+terminate_test_() ->
+    {spawn, ?_test(terminate_logs())}.
+
+sensitive_test_() ->
+    {spawn, ?_test(sensitive())}.
+
+%% Messages for a handover that is no longer queued are ignored.
+stray_handover_messages_test() ->
+    State = #{waiting => #{}, ready => [], claimer => self(), claim_due => false},
+    ?assertEqual(
+        {noreply, State},
+        gakudan_lease_server:handle_info({'DOWN', make_ref(), process, self(), normal}, State)
+    ),
+    ?assertEqual(
+        {noreply, State}, gakudan_lease_server:handle_info({handover_timeout, make_ref()}, State)
+    ).
+
+%% A settled handover leaves no timer or monitor behind.
+handover_settled_test() ->
+    {ok, _} = application:ensure_all_started(telemetry),
+    Snap = snapshot(~"lease-x", idle),
+    Base = #{ready => [], claimer => self(), claim_due => false},
+    Timer = erlang:send_after(60_000, self(), never),
+    Down = make_ref(),
+    ?assertMatch(
+        {noreply, #{waiting := #{}, ready := [{_, Snap}]}},
+        gakudan_lease_server:handle_info(
+            {'DOWN', Down, process, self(), normal}, Base#{waiting => #{Down => {Snap, Timer}}}
+        )
+    ),
+    ?assertEqual(false, erlang:read_timer(Timer)),
+    Idle = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Mon = monitor(process, Idle),
+    ?assertMatch(
+        {noreply, #{waiting := #{}}},
+        gakudan_lease_server:handle_info(
+            {handover_timeout, Mon}, Base#{waiting => #{Mon => {Snap, undefined}}}
+        )
+    ),
+    ?assertNot(erlang:demonitor(Mon, [info])),
+    Idle ! stop.
+
 renew_not_blocked() ->
     clean(),
     process_flag(trap_exit, true),
@@ -422,7 +483,8 @@ claim_refusals() ->
         [Id || {succeeded, _, _, #{run_id := Id}} <- Events]
     ),
     ?assertMatch([{claimed, _, #{count := 2}, _}], [E || {claimed, _, _, _} = E <- Events]),
-    Logs = [M || {log, #{msg := {report, M}}} <- Events],
+    Logs = logs(Events),
+    ?assertEqual([], [M || #{event := gakudan_lease_claim_crashed} = M <- Logs]),
     ?assert(
         lists:any(
             fun
@@ -440,6 +502,124 @@ claim_refusals() ->
             Logs
         )
     ).
+
+%% A failed claim is logged and the server carries on.
+claim_errors() ->
+    Events = claim([], fun() -> stub(#{claim => {error, db_down}}) end, fun() -> ok end),
+    ?assertEqual(
+        [db_down], [R || #{event := gakudan_lease_claim_failed, reason := R} <- logs(Events)]
+    ),
+    ?assertEqual([], [M || #{event := gakudan_lease_claim_crashed} = M <- logs(Events)]).
+
+%% A checkpointer without leasing is not an error.
+claim_unsupported() ->
+    Events = claim([], fun() -> stub(#{claim => {error, not_supported}}) end, fun() -> ok end),
+    ?assertEqual(
+        [],
+        [
+            M
+         || #{event := E} = M <- logs(Events),
+            E =:= gakudan_lease_claim_failed orelse E =:= gakudan_lease_claim_crashed
+        ]
+    ).
+
+%% The lease cannot be confirmed before the resume: the run is not resumed.
+hold_failed() ->
+    Snapshot = snapshot(~"lease-h", idle),
+    Events = claim(
+        [Snapshot],
+        fun() -> stub(#{claim => {return, [Snapshot]}, renew => {error, db_down}}) end,
+        fun() -> ok end
+    ),
+    ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]),
+    ?assertMatch([#{run_id := ~"lease-h", reason := db_down}], [M || {failed, _, _, M} <- Events]).
+
+%% The stale copy stopped but its row cannot be read back: do not resume.
+reload_failed() ->
+    Stale = spawn_link(fun() ->
+        receive
+            gakudan_lease_lost -> ok
+        end
+    end),
+    Snapshot = (snapshot(~"lease-l", idle))#{prior_owner => ~"node-o"},
+    Events = claim(
+        [Snapshot],
+        fun() ->
+            stub(#{claim => {return, [Snapshot]}, load => {error, db_down}}),
+            ok = gakudan_registry:register(~"lease-l", Stale, Stale, Stale, Stale)
+        end,
+        fun() -> ok end
+    ),
+    ?assertNot(is_process_alive(Stale)),
+    ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]),
+    ?assertMatch([#{run_id := ~"lease-l", reason := db_down}], [M || {failed, _, _, M} <- Events]).
+
+%% The slow stale copy saved a final status as it stopped: the handover must
+%% not bring the run back.
+handover_finished() ->
+    Stuck = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Events = claim(
+        [(snapshot(~"lease-stuck", idle))#{prior_owner => ~"node-o", stored_status => completed}],
+        fun() -> ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck) end,
+        fun() ->
+            ?assertMatch(#{waiting := [~"lease-stuck"]}, status()),
+            Stuck ! stop,
+            receive
+                {failed, _, _, #{run_id := ~"lease-stuck"}} = E -> self() ! E
+            after 5000 -> error(no_handover)
+            end
+        end
+    ),
+    ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]),
+    ?assertMatch([#{reason := stale_run_finished}], [M || {failed, _, _, M} <- Events]).
+
+%% Only a server stopping with queued handovers logs them, all of them.
+terminate_logs() ->
+    clean(),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{report => self()}}),
+    W = #{make_ref() => {snapshot(~"lease-w", idle), undefined}},
+    R = [{self(), snapshot(~"lease-r", idle)}],
+    try
+        ?assertEqual(ok, gakudan_lease_server:terminate(normal, #{waiting => #{}, ready => []})),
+        gakudan_lease_server:terminate(normal, #{waiting => W, ready => []}),
+        gakudan_lease_server:terminate(normal, #{waiting => #{}, ready => R}),
+        gakudan_lease_server:terminate(normal, #{waiting => W, ready => R}),
+        ?assertEqual(
+            [[~"lease-w"], [~"lease-r"], [~"lease-w", ~"lease-r"]],
+            [Ids || #{event := gakudan_lease_handover_dropped, run_ids := Ids} <- logs(drain([]))]
+        )
+    after
+        clean()
+    end.
+
+%% A queued handover carries a snapshot; the mailbox is not readable.
+sensitive() ->
+    clean(),
+    process_flag(trap_exit, true),
+    application:set_env(gakudan, lease, #{
+        enabled => true,
+        ttl_ms => 120_000,
+        renew_interval_ms => 60_000,
+        claim_interval_ms => 60_000,
+        owner_id => ~"node-t"
+    }),
+    {ok, Registry} = gakudan_registry:start_link(),
+    ok = gakudan_lease:freeze(),
+    {ok, Server} = gakudan_lease_server:start_link(),
+    try
+        ok = sys:suspend(Server),
+        Server ! {handover, self(), snapshot(~"lease-x", idle)},
+        ?assertEqual({messages, []}, process_info(Server, messages)),
+        ok = sys:resume(Server)
+    after
+        reap(Server),
+        reap(Registry),
+        clean()
+    end.
 
 claim(Snapshots) ->
     claim(Snapshots, fun() -> ok end, fun() -> ok end).
@@ -491,6 +671,14 @@ claim(Snapshots, Setup, Then) ->
         reap(Server),
         clean()
     end.
+
+stub(Opts) ->
+    application:set_env(
+        gakudan, default_checkpointer, {lease_stub_checkpointer, Opts#{report => self()}}
+    ).
+
+logs(Events) ->
+    [M || {log, #{msg := {report, M}}} <- Events].
 
 %% The server state as a crash report shows it.
 status() ->
