@@ -19,7 +19,8 @@ as before.
 
 Each interval, the TTL and the batch must be positive integers, and
 `renew_interval_ms` must be below `ttl_ms`; otherwise the lease server does
-not start.
+not start. The lease server reads these values once, when it starts, so a
+later change to the env takes effect only when it restarts.
 
 `owner_id` identifies this node across the shared store. Configure a stable
 value per node for production; the default combines `node()` with a per-boot
@@ -29,6 +30,7 @@ token, which is fine when nodes have distinct names.
 -export([
     enabled/0,
     config/0,
+    freeze/0,
     owner_id/0,
     ttl_ms/0,
     renew_interval_ms/0,
@@ -47,23 +49,55 @@ enabled() -> maps:get(enabled, config(), false) =:= true.
 -spec config() -> map().
 config() -> application:get_env(gakudan, lease, #{}).
 
+-doc """
+Validate the timing settings and keep them for every later read, so a bad
+value set at runtime cannot reach a running lease server or run.
+""".
+-spec freeze() -> ok | {error, term()}.
+freeze() ->
+    try
+        Settings = #{Key => read(Key) || Key := _ <- defaults()},
+        case Settings of
+            #{renew_interval_ms := Renew, ttl_ms := Ttl} when Renew < Ttl ->
+                persistent_term:put({?MODULE, settings}, Settings);
+            _ ->
+                {error, {bad_lease_config, renew_interval_not_below_ttl}}
+        end
+    catch
+        error:{bad_lease_config, _, _} = Reason -> {error, Reason}
+    end.
+
 -spec ttl_ms() -> pos_integer().
-ttl_ms() -> pos_int(ttl_ms, ?DEFAULT_TTL_MS).
+ttl_ms() -> setting(ttl_ms).
 
 -spec renew_interval_ms() -> pos_integer().
-renew_interval_ms() -> pos_int(renew_interval_ms, ?DEFAULT_RENEW_MS).
+renew_interval_ms() -> setting(renew_interval_ms).
 
 -spec claim_interval_ms() -> pos_integer().
-claim_interval_ms() -> pos_int(claim_interval_ms, ?DEFAULT_CLAIM_MS).
+claim_interval_ms() -> setting(claim_interval_ms).
 
 -spec claim_batch() -> pos_integer().
-claim_batch() -> pos_int(claim_batch, ?DEFAULT_BATCH).
+claim_batch() -> setting(claim_batch).
 
-pos_int(Key, Default) ->
-    case maps:get(Key, config(), Default) of
+setting(Key) ->
+    case persistent_term:get({?MODULE, settings}, undefined) of
+        #{Key := N} -> N;
+        undefined -> read(Key)
+    end.
+
+read(Key) ->
+    case maps:get(Key, config(), maps:get(Key, defaults())) of
         N when is_integer(N), N > 0 -> N;
         Bad -> error({bad_lease_config, Key, Bad})
     end.
+
+defaults() ->
+    #{
+        ttl_ms => ?DEFAULT_TTL_MS,
+        renew_interval_ms => ?DEFAULT_RENEW_MS,
+        claim_interval_ms => ?DEFAULT_CLAIM_MS,
+        claim_batch => ?DEFAULT_BATCH
+    }.
 
 -spec owner_id() -> gakudan_checkpointer:owner_id().
 owner_id() ->

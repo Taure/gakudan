@@ -190,6 +190,7 @@ end_per_testcase(_Case, _Config) ->
     _ = application:stop(gakudan),
     application:unset_env(gakudan, lease),
     persistent_term:erase({gakudan_lease, owner_id}),
+    persistent_term:erase({gakudan_lease, settings}),
     ok.
 
 %%----------------------------------------------------------------------

@@ -109,12 +109,15 @@ before the claim. When the claimed run is still live on the claiming node:
 - Otherwise another owner may have moved the run on. The lease server stops
   the local copy through the lease-lost path, which never writes, re-reads the
   row and resumes the run from the claimed snapshot only if it is still
-  active. A copy slow to stop (usually blocked in a database call) is left to
-  a separate process after 5 s, so the batch moves on: it waits up to one TTL
-  for the copy to exit, then does the same re-read and resume. The copy stays
-  registered meanwhile, so this node keeps renewing the lease and no other
-  node takes the run. A backend that does not set `prior_owner` gets this
-  branch.
+  active. A copy slow to stop (usually blocked in a database call) is handed
+  to the lease server after 5 s, so the batch moves on. The server watches
+  the copy for up to one TTL and, once it exits, queues the claimed snapshot
+  for its next worker. That worker is the only process that resumes runs, so
+  the handover and later claims never start the same run twice: it skips a
+  run that is registered again by then, and otherwise does the same re-read
+  and resume. The copy stays registered meanwhile, so this node keeps
+  renewing the lease and no other node takes the run. A backend that does
+  not set `prior_owner` gets this branch.
 
 Nothing renews a claimed run until it is registered, so the lease server
 renews each one just before resuming it and skips a run another node has
@@ -157,7 +160,10 @@ The intervals, the TTL and the batch must be positive integers, and
 `renew_interval_ms` must be below `ttl_ms` (otherwise every lease lapses
 between renews). `gakudan_lease_server` refuses to start on a bad value with
 `{bad_lease_config, Key, Value}` or `{bad_lease_config,
-renew_interval_not_below_ttl}`, so gakudan fails to boot.
+renew_interval_not_below_ttl}`, so gakudan fails to boot. The server keeps
+the values it validated at start, so a bad value set at runtime reaches
+neither the server nor the runs; a change takes effect when the server
+restarts.
 
 A claim backend must also implement `renew_leases/4`; the lease server renews
 each claimed run before resuming it.

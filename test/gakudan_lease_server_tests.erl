@@ -15,6 +15,12 @@ claim_refusals_test_() ->
 bad_config_test_() ->
     {spawn, ?_test(bad_config())}.
 
+frozen_config_test_() ->
+    {spawn, ?_test(frozen_config())}.
+
+handover_after_reclaim_test_() ->
+    {spawn, {timeout, 30, ?_test(handover_after_reclaim())}}.
+
 renew_not_blocked() ->
     clean(),
     process_flag(trap_exit, true),
@@ -84,6 +90,75 @@ bad_config() ->
         clean()
     end.
 
+%% A bad value set while the server runs must not crash it or the runs.
+frozen_config() ->
+    clean(),
+    process_flag(trap_exit, true),
+    application:set_env(gakudan, lease, #{
+        enabled => true, ttl_ms => 5000, renew_interval_ms => 20, owner_id => ~"node-t"
+    }),
+    application:set_env(
+        gakudan, default_checkpointer, {lease_stub_checkpointer, #{report => self()}}
+    ),
+    {ok, Registry} = gakudan_registry:start_link(),
+    Run = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    ok = gakudan_registry:register(~"run-t", Run, Run, Run, Run),
+    {ok, Server} = gakudan_lease_server:start_link(),
+    try
+        application:set_env(gakudan, lease, #{
+            enabled => true, ttl_ms => ~"5000", renew_interval_ms => 0
+        }),
+        flush_renews(),
+        [
+            receive
+                renewed -> ok
+            after 1000 -> error(renew_stopped)
+            end
+         || _ <- [1, 2, 3]
+        ],
+        ?assert(is_process_alive(Server)),
+        ?assertEqual(5000, gakudan_lease:ttl_ms()),
+        ?assertEqual(20, gakudan_lease:renew_interval_ms())
+    after
+        reap(Server),
+        Run ! stop,
+        reap(Registry),
+        clean()
+    end.
+
+%% The run was resumed again while its stale copy was stopping. The handover
+%% must leave that copy alone rather than start a second one next to it.
+handover_after_reclaim() ->
+    Stuck = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Current = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Events = claim(
+        [(snapshot(~"lease-stuck", idle))#{prior_owner => ~"node-o"}],
+        fun() -> ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck) end,
+        fun() ->
+            ?assertMatch(#{waiting := [~"lease-stuck"]}, status()),
+            ok = gakudan_registry:register(~"lease-stuck", Current, Current, Current, Current),
+            Stuck ! stop,
+            idle(50),
+            ?assertMatch({ok, #{run_sup := Current}}, gakudan_registry:lookup(~"lease-stuck"))
+        end
+    ),
+    ?assert(is_process_alive(Current)),
+    Current ! stop,
+    ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]),
+    ?assertEqual([], [E || {failed, _, _, _} = E <- Events]).
+
 claim_resumes() ->
     Events = claim([snapshot(~"lease-ok", idle)]),
     [{succeeded, _, #{system_time := T}, Meta}] = [E || {succeeded, _, _, _} = E <- Events],
@@ -135,6 +210,7 @@ claim_refusals() ->
         fun() ->
             %% The stuck copy outlived the claim's wait; once it stops, the
             %% handover resumes it from the claimed snapshot.
+            ?assertMatch(#{waiting := [~"lease-stuck"], ready := []}, status()),
             Stuck ! stop,
             receive
                 {succeeded, _, _, #{run_id := ~"lease-stuck"}} = E -> self() ! E
@@ -227,6 +303,23 @@ claim(Snapshots, Setup, Then) ->
         clean()
     end.
 
+%% The server state as a crash report shows it.
+status() ->
+    {status, _, _, [_, _, _, _, Misc]} = sys:get_status(gakudan_lease_server),
+    [State] = [S || {data, Data} <- Misc, {"State", S} <- Data],
+    State.
+
+idle(0) ->
+    error(handover_pending);
+idle(N) ->
+    case sys:get_state(gakudan_lease_server) of
+        #{waiting := Waiting, ready := [], claimer := undefined} when map_size(Waiting) =:= 0 ->
+            ok;
+        _ ->
+            timer:sleep(20),
+            idle(N - 1)
+    end.
+
 snapshot(RunId, Status) ->
     #{
         run_id => RunId,
@@ -271,7 +364,8 @@ clean() ->
     _ = application:stop(gakudan),
     [reap(whereis(Name)) || Name <- [gakudan_lease_server, gakudan_registry]],
     application:unset_env(gakudan, lease),
-    application:unset_env(gakudan, default_checkpointer).
+    application:unset_env(gakudan, default_checkpointer),
+    persistent_term:erase({gakudan_lease, settings}).
 
 reap(undefined) ->
     ok;
