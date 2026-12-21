@@ -6,7 +6,10 @@
 -export([start/2, stop/1]).
 
 start(_StartType, _StartArgs) ->
-    gakudan_sup:start_link().
+    case gakudan_lease:freeze() of
+        ok -> gakudan_sup:start_link();
+        {error, _} = Err -> Err
+    end.
 
 stop(_State) ->
     ok.

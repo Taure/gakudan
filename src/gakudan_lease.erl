@@ -19,8 +19,9 @@ as before.
 
 Each interval, the TTL and the batch must be positive integers, and
 `renew_interval_ms` must be below `ttl_ms`; otherwise the lease server does
-not start. The lease server reads these values once, when it starts, so a
-later change to the env takes effect only when it restarts.
+not start. The values are read once, when the `gakudan` application starts,
+so a later change to the env takes effect only on the next application
+start.
 
 `owner_id` identifies this node across the shared store. Configure a stable
 value per node for production; the default combines `node()` with a per-boot
@@ -44,26 +45,22 @@ token, which is fine when nodes have distinct names.
 -define(DEFAULT_BATCH, 50).
 
 -spec enabled() -> boolean().
-enabled() -> maps:get(enabled, config(), false) =:= true.
+enabled() -> setting(enabled).
 
--spec config() -> map().
+-spec config() -> term().
 config() -> application:get_env(gakudan, lease, #{}).
 
 -doc """
-Validate the timing settings and keep them for every later read, so a bad
-value set at runtime cannot reach a running lease server or run.
+Validate the lease settings and keep them for every later read until the
+next call. `gakudan_app` calls it once per start, so a value set at runtime
+reaches neither the lease server nor the runs, even when the server restarts.
 """.
 -spec freeze() -> ok | {error, term()}.
 freeze() ->
     try
-        Settings = #{Key => read(Key) || Key := _ <- defaults()},
-        case Settings of
-            #{renew_interval_ms := Renew, ttl_ms := Ttl} when Renew < Ttl ->
-                persistent_term:put({?MODULE, settings}, Settings);
-            _ ->
-                {error, {bad_lease_config, renew_interval_not_below_ttl}}
-        end
+        persistent_term:put({?MODULE, settings}, settings(config()))
     catch
+        error:{bad_lease_config, _} = Reason -> {error, Reason};
         error:{bad_lease_config, _, _} = Reason -> {error, Reason}
     end.
 
@@ -80,13 +77,28 @@ claim_interval_ms() -> setting(claim_interval_ms).
 claim_batch() -> setting(claim_batch).
 
 setting(Key) ->
-    case persistent_term:get({?MODULE, settings}, undefined) of
-        #{Key := N} -> N;
-        undefined -> read(Key)
-    end.
+    Settings =
+        case persistent_term:get({?MODULE, settings}, undefined) of
+            #{} = Frozen -> Frozen;
+            undefined -> settings(config())
+        end,
+    maps:get(Key, Settings).
 
-read(Key) ->
-    case maps:get(Key, config(), maps:get(Key, defaults())) of
+settings(#{enabled := true} = Config) ->
+    Settings = #{Key => read(Config, Key) || Key := _ <- defaults()},
+    case Settings of
+        #{renew_interval_ms := Renew, ttl_ms := Ttl} when Renew < Ttl ->
+            Settings#{enabled => true};
+        _ ->
+            error({bad_lease_config, renew_interval_not_below_ttl})
+    end;
+settings(Config) when is_map(Config) ->
+    (defaults())#{enabled => false};
+settings(Config) ->
+    error({bad_lease_config, lease, Config}).
+
+read(Config, Key) ->
+    case maps:get(Key, Config, maps:get(Key, defaults())) of
         N when is_integer(N), N > 0 -> N;
         Bad -> error({bad_lease_config, Key, Bad})
     end.
@@ -111,8 +123,8 @@ owner_id() ->
     end.
 
 configured_or_default() ->
-    case maps:get(owner_id, config(), undefined) of
-        Bin when is_binary(Bin) -> Bin;
+    case config() of
+        #{owner_id := Bin} when is_binary(Bin) -> Bin;
         _ -> default_owner_id()
     end.
 

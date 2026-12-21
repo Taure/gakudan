@@ -114,8 +114,8 @@ before the claim. When the claimed run is still live on the claiming node:
   the copy for up to one TTL and, once it exits, queues the claimed snapshot
   for its next worker. That worker is the only process that resumes runs, so
   the handover and later claims never start the same run twice: it skips a
-  run that is registered again by then, and otherwise does the same re-read
-  and resume. The copy stays registered meanwhile, so this node keeps
+  run registered again by another supervisor by then, and otherwise does the
+  same re-read and resume. The copy stays registered meanwhile, so this node keeps
   renewing the lease and no other node takes the run. A backend that does
   not set `prior_owner` gets this branch.
 
@@ -125,10 +125,13 @@ taken meanwhile.
 
 Residual: a stale copy keeps running until it handles the lease-lost signal,
 which is later the further down the claim batch it is. Its snapshot writes in
-that window are replaced by the resumed copy's next save (the resume uses the
-claimed snapshot, not the row). If the copy outlives the handover's one-TTL
-wait, the claimed snapshot is dropped and the next sweep resumes from the row.
-Its LLM step and
+that window pass the owner check and stay in the row until the resumed copy
+next saves (the resume uses the claimed snapshot, not the row). A run resumed
+`idle` or `awaiting_human` does not save until it moves on, which can be
+hours. Until then the row shows the stale state, and if this node dies, the
+next claim resumes from it. The same happens when the claimed snapshot is
+dropped: the copy outlives the handover's one-TTL wait, or the lease server
+restarts with handovers queued (it logs their run ids). Its LLM step and
 tool-result rows stay in the ledger (they carry no owner check) and become the
 history the resumed copy replays, on top of any external side effects. A
 per-claim epoch checked on every write would close the window.
@@ -158,12 +161,13 @@ today.
 
 The intervals, the TTL and the batch must be positive integers, and
 `renew_interval_ms` must be below `ttl_ms` (otherwise every lease lapses
-between renews). `gakudan_lease_server` refuses to start on a bad value with
-`{bad_lease_config, Key, Value}` or `{bad_lease_config,
-renew_interval_not_below_ttl}`, so gakudan fails to boot. The server keeps
-the values it validated at start, so a bad value set at runtime reaches
-neither the server nor the runs; a change takes effect when the server
-restarts.
+between renews). When leasing is enabled, the `gakudan` application refuses
+to start on a bad value with `{bad_lease_config, Key, Value}` or
+`{bad_lease_config, renew_interval_not_below_ttl}`; a `lease` env that is
+not a map gives `{bad_lease_config, lease, Value}`. The settings, `enabled`
+included, are validated and kept once per application start, so a value set
+at runtime reaches neither the lease server (even when it restarts) nor the
+runs; a change takes effect on the next application start.
 
 A claim backend must also implement `renew_leases/4`; the lease server renews
 each claimed run before resuming it.

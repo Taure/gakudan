@@ -21,6 +21,23 @@ frozen_config_test_() ->
 handover_after_reclaim_test_() ->
     {spawn, {timeout, 30, ?_test(handover_after_reclaim())}}.
 
+format_status_test() ->
+    Snap = snapshot(~"lease-x", idle),
+    Status = gakudan_lease_server:format_status(#{
+        message => {handover, self(), Snap},
+        state => #{waiting => #{make_ref() => {Snap, undefined}}, ready => [{self(), Snap}]}
+    }),
+    ?assertEqual(
+        #{
+            message => {handover, self(), ~"lease-x"},
+            state => #{waiting => [~"lease-x"], ready => [~"lease-x"]}
+        },
+        Status
+    ).
+
+handover_before_reap_test_() ->
+    {spawn, {timeout, 30, ?_test(handover_before_reap())}}.
+
 renew_not_blocked() ->
     clean(),
     process_flag(trap_exit, true),
@@ -37,6 +54,7 @@ renew_not_blocked() ->
         end
     end),
     ok = gakudan_registry:register(~"run-t", Run, Run, Run, Run),
+    ok = gakudan_lease:freeze(),
     {ok, Server} = gakudan_lease_server:start_link(),
     try
         Claimer =
@@ -68,24 +86,28 @@ renew_not_blocked() ->
 bad_config() ->
     clean(),
     process_flag(trap_exit, true),
-    application:set_env(gakudan, lease, #{
-        enabled => true, ttl_ms => 1000, renew_interval_ms => 1000, owner_id => ~"node-t"
-    }),
+    Refused = fun(Lease) ->
+        application:set_env(gakudan, lease, Lease),
+        gakudan_lease:freeze()
+    end,
     try
         ?assertEqual(
             {error, {bad_lease_config, renew_interval_not_below_ttl}},
-            gakudan_lease_server:start_link()
+            Refused(#{enabled => true, ttl_ms => 1000, renew_interval_ms => 1000})
         ),
-        application:set_env(gakudan, lease, #{enabled => true, claim_batch => 0}),
         ?assertEqual(
             {error, {bad_lease_config, claim_batch, 0}},
-            gakudan_lease_server:start_link()
+            Refused(#{enabled => true, claim_batch => 0})
         ),
-        application:set_env(gakudan, lease, #{enabled => true, ttl_ms => ~"30000"}),
         ?assertEqual(
             {error, {bad_lease_config, ttl_ms, ~"30000"}},
-            gakudan_lease_server:start_link()
-        )
+            Refused(#{enabled => true, ttl_ms => ~"30000"})
+        ),
+        ?assertEqual({error, {bad_lease_config, lease, on}}, Refused(on)),
+        ?assertEqual(ok, Refused(#{enabled => false, ttl_ms => ~"30000"})),
+        application:set_env(gakudan, lease, #{enabled => true, claim_batch => 0}),
+        ?assertMatch({error, _}, application:ensure_all_started(gakudan)),
+        ?assertEqual(undefined, whereis(gakudan_sup))
     after
         clean()
     end.
@@ -107,10 +129,11 @@ frozen_config() ->
         end
     end),
     ok = gakudan_registry:register(~"run-t", Run, Run, Run, Run),
+    ok = gakudan_lease:freeze(),
     {ok, Server} = gakudan_lease_server:start_link(),
     try
         application:set_env(gakudan, lease, #{
-            enabled => true, ttl_ms => ~"5000", renew_interval_ms => 0
+            enabled => false, ttl_ms => ~"5000", renew_interval_ms => 0
         }),
         flush_renews(),
         [
@@ -121,8 +144,14 @@ frozen_config() ->
          || _ <- [1, 2, 3]
         ],
         ?assert(is_process_alive(Server)),
+        ?assert(gakudan_lease:enabled()),
         ?assertEqual(5000, gakudan_lease:ttl_ms()),
-        ?assertEqual(20, gakudan_lease:renew_interval_ms())
+        ?assertEqual(20, gakudan_lease:renew_interval_ms()),
+        application:set_env(gakudan, lease, on),
+        reap(Server),
+        {ok, Restarted} = gakudan_lease_server:start_link(),
+        ?assert(gakudan_lease:enabled()),
+        reap(Restarted)
     after
         reap(Server),
         Run ! stop,
@@ -158,6 +187,29 @@ handover_after_reclaim() ->
     Current ! stop,
     ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]),
     ?assertEqual([], [E || {failed, _, _, _} = E <- Events]).
+
+%% The lease server can see the stale copy exit before the registry does,
+%% and find the dead copy still registered. That is not a newer copy.
+handover_before_reap() ->
+    Stuck = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Events = claim(
+        [(snapshot(~"lease-stuck", idle))#{prior_owner => ~"node-o"}],
+        fun() -> ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck) end,
+        fun() ->
+            ok = sys:suspend(gakudan_registry),
+            Stuck ! stop,
+            timer:sleep(500),
+            ok = sys:resume(gakudan_registry)
+        end
+    ),
+    ?assertMatch(
+        [{succeeded, _, _, #{run_id := ~"lease-stuck"}}],
+        [E || {succeeded, _, _, _} = E <- Events]
+    ).
 
 claim_resumes() ->
     Events = claim([snapshot(~"lease-ok", idle)]),
@@ -274,6 +326,7 @@ claim(Snapshots, Setup, Then) ->
         default_checkpointer,
         {lease_stub_checkpointer, #{report => self(), claim => {return, Snapshots}}}
     ),
+    ok = gakudan_lease:freeze(),
     Id = {?MODULE, self()},
     Self = self(),
     ok = telemetry:attach_many(

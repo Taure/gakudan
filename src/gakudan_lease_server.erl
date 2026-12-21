@@ -22,29 +22,26 @@ talk to each other. See ADR 0023.
 -include_lib("kernel/include/logger.hrl").
 
 -export([start_link/0]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, format_status/1]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
+%% Handed-over snapshots carry run state: keep them out of crash reports
+%% (sensitive covers the mailbox, format_status/1 the state and last message).
 init([]) ->
-    case gakudan_lease:freeze() of
-        ok ->
-            process_flag(trap_exit, true),
-            OwnerId = gakudan_lease:owner_id(),
-            self() ! claim,
-            self() ! renew,
-            {ok, #{
-                owner => OwnerId,
-                claimer => undefined,
-                claiming => false,
-                claim_due => false,
-                waiting => #{},
-                ready => []
-            }};
-        {error, Reason} ->
-            {stop, Reason}
-    end.
+    process_flag(trap_exit, true),
+    process_flag(sensitive, true),
+    self() ! claim,
+    self() ! renew,
+    {ok, #{
+        owner => gakudan_lease:owner_id(),
+        claimer => undefined,
+        claiming => false,
+        claim_due => false,
+        waiting => #{},
+        ready => []
+    }}.
 
 handle_call(_Msg, _From, State) ->
     {reply, {error, unknown_call}, State}.
@@ -58,11 +55,11 @@ handle_info({handover, Sup, Snapshot}, #{waiting := Waiting} = State) ->
     Ref = monitor(process, Sup),
     Timer = erlang:send_after(gakudan_lease:ttl_ms(), self(), {handover_timeout, Ref}),
     {noreply, State#{waiting := Waiting#{Ref => {Snapshot, Timer}}}};
-handle_info({'DOWN', Ref, process, _, _}, #{waiting := Waiting, ready := Ready} = State) ->
+handle_info({'DOWN', Ref, process, Sup, _}, #{waiting := Waiting, ready := Ready} = State) ->
     case maps:take(Ref, Waiting) of
         {{Snapshot, Timer}, Rest} ->
             _ = erlang:cancel_timer(Timer),
-            work(State#{waiting := Rest, ready := [Snapshot | Ready]});
+            work(State#{waiting := Rest, ready := [{Sup, Snapshot} | Ready]});
         error ->
             {noreply, State}
     end;
@@ -93,16 +90,33 @@ handle_info(renew, State) ->
 handle_info(_Msg, State) ->
     {noreply, State}.
 
-%% Snapshots carry run state, so a crash report names only their run ids.
-format_status(#{state := #{waiting := Waiting, ready := Ready} = State} = Status) ->
-    Status#{
-        state := State#{
-            waiting := [maps:get(run_id, S, undefined) || {S, _} <- maps:values(Waiting)],
-            ready := [maps:get(run_id, S, undefined) || S <- Ready]
-        }
-    };
+%% The queued handovers are lost with the server; recovery falls back to the
+%% stored row once their leases lapse. Say which runs that is.
+terminate(_Reason, #{waiting := Waiting, ready := Ready}) when
+    map_size(Waiting) > 0; Ready =/= []
+->
+    ?LOG_WARNING(#{event => gakudan_lease_handover_dropped, run_ids => queued(Waiting, Ready)});
+terminate(_Reason, _State) ->
+    ok.
+
 format_status(Status) ->
-    Status.
+    maps:map(fun redact/2, Status).
+
+redact(state, #{waiting := Waiting, ready := Ready} = State) ->
+    State#{
+        waiting := [run_id(S) || {S, _} <- maps:values(Waiting)],
+        ready := [run_id(S) || {_, S} <- Ready]
+    };
+redact(message, {handover, Sup, Snapshot}) ->
+    {handover, Sup, run_id(Snapshot)};
+redact(_Key, Value) ->
+    Value.
+
+queued(Waiting, Ready) ->
+    [run_id(S) || {S, _} <- maps:values(Waiting)] ++ [run_id(S) || {_, S} <- Ready].
+
+run_id(#{run_id := RunId}) -> RunId;
+run_id(_) -> undefined.
 
 %% One worker at a time resumes runs, so a handed-over run and a claimed one
 %% are never started side by side. It takes the handovers that are ready,
@@ -119,20 +133,25 @@ work(State) ->
 
 run_worker(Server, OwnerId, Ready, Due) ->
     with_handle(fun(Handle) ->
-        _ = [guarded(fun take_over/3, S, Handle, OwnerId) || S <- Ready],
+        _ = [
+            guarded(fun(Snap, H, O) -> take_over(Dead, Snap, H, O) end, S, Handle, OwnerId)
+         || {Dead, S} <- Ready
+        ],
         case Due of
             true -> do_claim(Server, Handle, OwnerId);
             false -> ok
         end
     end).
 
-%% The stale copy is gone. A run registered since then was resumed by a
-%% later claim and is current; otherwise resume from the claimed snapshot.
-take_over(#{run_id := RunId} = Snapshot, Handle, OwnerId) ->
+%% The stale copy is gone. A run registered by another supervisor since then
+%% was resumed by a later claim and is current. The dead copy's own entry can
+%% still be there, as the registry handles its DOWN on its own schedule.
+take_over(Dead, #{run_id := RunId} = Snapshot, Handle, OwnerId) ->
     case gakudan_registry:lookup(RunId) of
-        {ok, _} ->
+        {ok, #{run_sup := Sup}} when Sup =/= Dead ->
+            ?LOG_INFO(#{event => gakudan_lease_handover_skipped, run_id => RunId}),
             already_running;
-        {error, not_found} ->
+        _ ->
             case still_active(Handle, RunId) of
                 ok -> resume(Snapshot, Handle, OwnerId);
                 {error, _} = Err -> failed(Snapshot, Err)
