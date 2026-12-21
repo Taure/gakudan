@@ -37,6 +37,7 @@ start_link() ->
 register(RunId, RunSup, RunStatem, Blackboard, Stream) ->
     gen_server:call(?MODULE, {register, RunId, RunSup, RunStatem, Blackboard, Stream}).
 
+%% Called from the run statem: only the caller's own entry is removed.
 -spec unregister(gakudan:run_id()) -> ok.
 unregister(RunId) ->
     gen_server:cast(?MODULE, {unregister, RunId, self()}).

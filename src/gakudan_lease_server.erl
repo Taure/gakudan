@@ -109,8 +109,15 @@ redact(state, #{waiting := Waiting, ready := Ready} = State) ->
     };
 redact(message, {handover, Sup, Snapshot}) ->
     {handover, Sup, run_id(Snapshot)};
+redact(log, Log) when is_list(Log) ->
+    [redact_event(Event) || Event <- Log];
 redact(_Key, Value) ->
     Value.
+
+%% Events in the sys debug log, kept when `sys:log/2` is on.
+redact_event({in, Msg}) -> {in, redact(message, Msg)};
+redact_event({noreply, State}) -> {noreply, redact(state, State)};
+redact_event(Event) -> Event.
 
 queued(Waiting, Ready) ->
     [run_id(S) || {S, _} <- maps:values(Waiting)] ++ [run_id(S) || {_, S} <- Ready].
@@ -121,27 +128,35 @@ run_id(_) -> undefined.
 %% One worker at a time resumes runs, so a handed-over run and a claimed one
 %% are never started side by side. It takes the handovers that are ready,
 %% then claims when a claim is due.
-work(#{claimer := undefined, claim_due := Due, ready := Ready} = State) when
+work(#{claimer := undefined, claim_due := Due, ready := Ready, owner := Owner} = State) when
     Due; Ready =/= []
 ->
     Server = self(),
-    Owner = maps:get(owner, State),
     Claimer = spawn_link(fun() -> run_worker(Server, Owner, lists:reverse(Ready), Due) end),
     {noreply, State#{claimer := Claimer, claiming := Due, claim_due := false, ready := []}};
 work(State) ->
     {noreply, State}.
 
 run_worker(Server, OwnerId, Ready, Due) ->
-    with_handle(fun(Handle) ->
-        _ = [
-            guarded(fun(Snap, H, O) -> take_over(Dead, Snap, H, O) end, S, Handle, OwnerId)
-         || {Dead, S} <- Ready
-        ],
+    Worked = with_handle(fun(Handle) ->
+        lists:foreach(
+            fun({Dead, S}) -> guarded(S, fun() -> take_over(Dead, S, Handle, OwnerId) end) end,
+            Ready
+        ),
         case Due of
             true -> do_claim(Server, Handle, OwnerId);
             false -> ok
         end
-    end).
+    end),
+    case {Worked, Ready} of
+        {no_checkpointer, [_ | _]} ->
+            ?LOG_WARNING(#{
+                event => gakudan_lease_handover_dropped,
+                run_ids => [run_id(S) || {_, S} <- Ready]
+            });
+        _ ->
+            ok
+    end.
 
 %% The stale copy is gone. A run registered by another supervisor since then
 %% was resumed by a later claim and is current. The dead copy's own entry can
@@ -164,8 +179,11 @@ do_claim(Server, Handle, OwnerId) ->
         {ok, []} ->
             ok;
         {ok, Snapshots} ->
-            Claim = fun(S, H, O) -> resume_claimed(Server, S, H, O) end,
-            Resumed = [ok || S <- Snapshots, guarded(Claim, S, Handle, OwnerId) =:= ok],
+            Resumed = [
+                ok
+             || S <- Snapshots,
+                guarded(S, fun() -> resume_claimed(Server, S, Handle, OwnerId) end) =:= ok
+            ],
             case Resumed of
                 [] ->
                     ok;
@@ -184,9 +202,9 @@ do_claim(Server, Handle, OwnerId) ->
 
 %% One snapshot that raises must not take the rest of the batch down with it.
 %% The stack is not logged: its arguments can hold the snapshot.
-guarded(Fun, Snapshot, Handle, OwnerId) ->
+guarded(Snapshot, Fun) ->
     try
-        Fun(Snapshot, Handle, OwnerId)
+        Fun()
     catch
         Class:Reason ->
             ?LOG_WARNING(#{
@@ -234,12 +252,8 @@ failed(#{run_id := RunId}, {error, Reason}) ->
     ),
     error.
 
-%% A claimed run can still be live here when this node's renew was late. If
-%% this node also owned the row before the claim, no other node took it in
-%% between (an owned write refuses a non-owner), so the live copy is current.
-%% Otherwise another owner may have moved the run on: stop the stale copy
-%% through the lease-lost path, which never writes, and resume from the
-%% claimed snapshot. See ADR 0023.
+%% A claimed run still live here is current only if this node owned the row
+%% before the claim. See ADR 0023.
 stop_stale(Server, #{run_id := RunId} = Snapshot, Handle, OwnerId) ->
     case {gakudan_registry:lookup(RunId), maps:get(prior_owner, Snapshot, undefined)} of
         {{error, not_found}, _} ->
@@ -250,18 +264,15 @@ stop_stale(Server, #{run_id := RunId} = Snapshot, Handle, OwnerId) ->
             stop_copy(Server, Sup, Statem, Snapshot, Handle)
     end.
 
-%% A copy slow to stop is usually blocked in a database call. Hand the claimed
-%% snapshot to the lease server, which queues it for the next worker once the
-%% copy is gone, so the batch moves on and the snapshot is not dropped. The
-%% copy stays registered until then, so this node keeps renewing the lease
-%% and no other node takes it.
+%% A copy slow to stop is handed to the lease server so the batch moves on.
+%% See ADR 0023.
 stop_copy(Server, Sup, Statem, #{run_id := RunId} = Snapshot, Handle) ->
     ?LOG_WARNING(#{event => gakudan_lease_stale_run, run_id => RunId}),
     Ref = monitor(process, Sup),
     Statem ! gakudan_lease_lost,
     receive
         {'DOWN', Ref, process, Sup, _} -> still_active(Handle, RunId)
-    after 5000 ->
+    after gakudan_lease:stop_wait_ms() ->
         demonitor(Ref, [flush]),
         Server ! {handover, Sup, Snapshot},
         handover
@@ -338,12 +349,13 @@ fence(RunId) ->
 with_handle(Fun) ->
     case application:get_env(gakudan, default_checkpointer, undefined) of
         undefined ->
-            ok;
+            no_checkpointer;
         {Mod, Opts} ->
             case gakudan_checkpointer:init(Mod, Opts) of
                 {ok, Handle} ->
                     Fun(Handle);
                 {error, Reason} ->
-                    ?LOG_ERROR(#{event => gakudan_lease_init_failed, reason => Reason})
+                    ?LOG_ERROR(#{event => gakudan_lease_init_failed, reason => Reason}),
+                    no_checkpointer
             end
     end.

@@ -470,7 +470,8 @@ Postgres-class backend - it relies on `FOR UPDATE SKIP LOCKED`):
         ttl_ms => 30000,
         renew_interval_ms => 10000,
         claim_interval_ms => 15000,
-        claim_batch => 50
+        claim_batch => 50,
+        stop_wait_ms => 5000
     }}
 ]}.
 ```
@@ -478,6 +479,10 @@ Postgres-class backend - it relies on `FOR UPDATE SKIP LOCKED`):
 Run new agents on whichever node a load balancer picks; orphaned runs
 migrate on their own. Configure a stable `owner_id` per node in
 production.
+
+The lease settings are checked and kept once, when the `gakudan`
+application starts. A bad value stops the application from starting, and
+a change made at runtime takes effect only on the next start.
 
 ## Streaming
 

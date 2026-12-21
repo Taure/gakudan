@@ -31,7 +31,8 @@ late_reap() ->
         exit(Registry, kill)
     end.
 
-%% The registry gets its own DOWN; a call after ours is handled after it.
+%% The registry gets its own DOWN. Our sync call usually lands after it; the
+%% assertions that follow depend on that.
 kill(Pid) ->
     Ref = monitor(process, Pid),
     exit(Pid, kill),

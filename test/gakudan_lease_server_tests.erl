@@ -23,20 +23,33 @@ handover_after_reclaim_test_() ->
 
 format_status_test() ->
     Snap = snapshot(~"lease-x", idle),
+    State = #{waiting => #{make_ref() => {Snap, undefined}}, ready => [{self(), Snap}]},
+    Redacted = #{waiting => [~"lease-x"], ready => [~"lease-x"]},
     Status = gakudan_lease_server:format_status(#{
         message => {handover, self(), Snap},
-        state => #{waiting => #{make_ref() => {Snap, undefined}}, ready => [{self(), Snap}]}
+        state => State,
+        log => [{in, {handover, self(), Snap}}, {noreply, State}, {in, renew}]
     }),
     ?assertEqual(
         #{
             message => {handover, self(), ~"lease-x"},
-            state => #{waiting => [~"lease-x"], ready => [~"lease-x"]}
+            state => Redacted,
+            log => [{in, {handover, self(), ~"lease-x"}}, {noreply, Redacted}, {in, renew}]
         },
         Status
     ).
 
 handover_before_reap_test_() ->
     {spawn, {timeout, 30, ?_test(handover_before_reap())}}.
+
+handover_timeout_test_() ->
+    {spawn, {timeout, 30, ?_test(handover_timeout())}}.
+
+handover_dropped_test_() ->
+    {spawn, {timeout, 30, ?_test(handover_dropped())}}.
+
+lease_taken_test_() ->
+    {spawn, {timeout, 30, ?_test(lease_taken())}}.
 
 renew_not_blocked() ->
     clean(),
@@ -179,7 +192,7 @@ handover_after_reclaim() ->
             ?assertMatch(#{waiting := [~"lease-stuck"]}, status()),
             ok = gakudan_registry:register(~"lease-stuck", Current, Current, Current, Current),
             Stuck ! stop,
-            idle(50),
+            await_idle(50),
             ?assertMatch({ok, #{run_sup := Current}}, gakudan_registry:lookup(~"lease-stuck"))
         end
     ),
@@ -202,13 +215,114 @@ handover_before_reap() ->
         fun() ->
             ok = sys:suspend(gakudan_registry),
             Stuck ! stop,
-            timer:sleep(500),
+            %% The resume registers the run, so the worker got past the dead
+            %% copy's entry while the registry still held it.
+            await_register(~"lease-stuck", 100),
             ok = sys:resume(gakudan_registry)
         end
     ),
     ?assertMatch(
         [{succeeded, _, _, #{run_id := ~"lease-stuck"}}],
         [E || {succeeded, _, _, _} = E <- Events]
+    ).
+
+%% A copy that outlives the handover's wait is left alone, and the claimed
+%% snapshot is not resumed next to it.
+handover_timeout() ->
+    Stuck = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Events = claim(
+        [(snapshot(~"lease-stuck", idle))#{prior_owner => ~"node-o"}],
+        fun() ->
+            application:set_env(gakudan, lease, #{
+                enabled => true,
+                ttl_ms => 300,
+                renew_interval_ms => 100,
+                claim_interval_ms => 60_000,
+                stop_wait_ms => 50,
+                owner_id => ~"node-t"
+            }),
+            ok = gakudan_lease:freeze(),
+            ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck)
+        end,
+        fun() ->
+            receive
+                {failed, _, _, #{run_id := ~"lease-stuck"}} = E -> self() ! E
+            after 2000 -> error(no_timeout)
+            end,
+            ?assertMatch(#{waiting := [], ready := []}, status()),
+            ?assert(is_process_alive(Stuck))
+        end
+    ),
+    Stuck ! stop,
+    ?assertMatch([#{reason := stale_run_alive}], [M || {failed, _, _, M} <- Events]),
+    ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]).
+
+%% A queued handover that cannot be resumed is dropped, and its run id logged:
+%% once when the checkpointer is gone, once when the server stops.
+handover_dropped() ->
+    Stuck = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Waiting = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Events = claim(
+        [
+            (snapshot(~"lease-stuck", idle))#{prior_owner => ~"node-o"},
+            (snapshot(~"lease-waiting", idle))#{prior_owner => ~"node-o"}
+        ],
+        fun() ->
+            ok = gakudan_registry:register(~"lease-stuck", Stuck, Stuck, Stuck, Stuck),
+            ok = gakudan_registry:register(~"lease-waiting", Waiting, Waiting, Waiting, Waiting)
+        end,
+        fun() ->
+            application:unset_env(gakudan, default_checkpointer),
+            Stuck ! stop,
+            receive
+                {log, #{msg := {report, #{event := gakudan_lease_handover_dropped}}}} = E ->
+                    self() ! E
+            after 2000 -> error(not_dropped)
+            end,
+            ok = gen_server:stop(gakudan_lease_server)
+        end
+    ),
+    Waiting ! stop,
+    Dropped = [
+        Ids
+     || {log, #{msg := {report, #{event := gakudan_lease_handover_dropped, run_ids := Ids}}}} <-
+            Events
+    ],
+    ?assertEqual([[~"lease-stuck"], [~"lease-waiting"]], Dropped),
+    ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]).
+
+%% The lease was taken while the batch was worked through: do not resume.
+lease_taken() ->
+    Snapshots = [snapshot(~"lease-taken", idle)],
+    Events = claim(
+        Snapshots,
+        fun() ->
+            application:set_env(
+                gakudan,
+                default_checkpointer,
+                {lease_stub_checkpointer, #{
+                    report => self(), claim => {return, Snapshots}, renew => none
+                }}
+            )
+        end,
+        fun() -> ok end
+    ),
+    ?assertEqual([], [E || {succeeded, _, _, _} = E <- Events]),
+    ?assertMatch(
+        [#{run_id := ~"lease-taken", reason := lease_taken}],
+        [M || {failed, _, _, M} <- Events]
     ).
 
 claim_resumes() ->
@@ -273,7 +387,6 @@ claim_refusals() ->
     ?assertNot(is_process_alive(Stale)),
     ?assert(is_process_alive(Mine)),
     Mine ! stop,
-    ?assertEqual([], [Id || {released, Id} <- Events]),
     Failed = [Meta || {failed, _, #{system_time := T}, Meta} <- Events, is_integer(T)],
     ?assertEqual(
         [
@@ -319,6 +432,7 @@ claim(Snapshots, Setup, Then) ->
         ttl_ms => 120_000,
         renew_interval_ms => 60_000,
         claim_interval_ms => 60_000,
+        stop_wait_ms => 100,
         owner_id => ~"node-t"
     }),
     application:set_env(
@@ -362,15 +476,27 @@ status() ->
     [State] = [S || {data, Data} <- Misc, {"State", S} <- Data],
     State.
 
-idle(0) ->
+await_idle(0) ->
     error(handover_pending);
-idle(N) ->
+await_idle(N) ->
     case sys:get_state(gakudan_lease_server) of
         #{waiting := Waiting, ready := [], claimer := undefined} when map_size(Waiting) =:= 0 ->
             ok;
         _ ->
             timer:sleep(20),
-            idle(N - 1)
+            await_idle(N - 1)
+    end.
+
+await_register(_RunId, 0) ->
+    error(no_register);
+await_register(RunId, N) ->
+    {messages, Queued} = process_info(whereis(gakudan_registry), messages),
+    case [M || {'$gen_call', _, {register, Id, _, _, _, _}} = M <- Queued, Id =:= RunId] of
+        [_ | _] ->
+            ok;
+        [] ->
+            timer:sleep(20),
+            await_register(RunId, N - 1)
     end.
 
 snapshot(RunId, Status) ->
@@ -403,8 +529,6 @@ drain(Acc) ->
         {Kind, _, _, _} = E when Kind =:= succeeded; Kind =:= failed; Kind =:= claimed ->
             drain([E | Acc]);
         {log, _} = E ->
-            drain([E | Acc]);
-        {released, _} = E ->
             drain([E | Acc])
     after 200 -> lists:reverse(Acc)
     end.

@@ -1308,7 +1308,7 @@ lease_handover_after_slow_stop(_Config) ->
     ok = sys:suspend(Stale),
     gakudan_lease_server ! claim,
     ok = await_lease(RunId, 50),
-    timer:sleep(5500),
+    ok = await_handover(RunId, 50),
     ok = gakudan_checkpointer:save_snapshot(H, Claimed#{
         turn => 0,
         owner => ~"node-a",
@@ -1341,7 +1341,8 @@ lease_run() ->
         owner_id => ~"node-a",
         ttl_ms => 600_000,
         renew_interval_ms => 300_000,
-        claim_interval_ms => 600_000
+        claim_interval_ms => 600_000,
+        stop_wait_ms => 200
     }),
     {ok, _} = application:ensure_all_started(gakudan),
     {ok, _Sup, RunId} = gakudan:start_run(#{
@@ -1380,6 +1381,16 @@ await_lease(RunId, N) ->
     of
         #{rows := [#{owner_id := ~"node-a"}]} -> ok;
         _ -> retry(fun() -> await_lease(RunId, N - 1) end)
+    end.
+
+%% The claim gave up waiting for the stale copy and handed it to the server.
+await_handover(_RunId, 0) ->
+    ct:fail(never_handed_over);
+await_handover(RunId, N) ->
+    #{waiting := Waiting} = sys:get_state(gakudan_lease_server),
+    case [Id || {#{run_id := Id}, _} <- maps:values(Waiting), Id =:= RunId] of
+        [_] -> ok;
+        [] -> retry(fun() -> await_handover(RunId, N - 1) end)
     end.
 
 retry(Next) ->

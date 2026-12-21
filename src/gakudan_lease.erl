@@ -13,19 +13,21 @@ as before.
     ttl_ms => 30000,
     renew_interval_ms => 10000,
     claim_interval_ms => 15000,
-    claim_batch => 50
+    claim_batch => 50,
+    stop_wait_ms => 5000          % wait for a stale local copy to stop
 }}
 ```
 
-Each interval, the TTL and the batch must be positive integers, and
-`renew_interval_ms` must be below `ttl_ms`; otherwise the lease server does
-not start. The values are read once, when the `gakudan` application starts,
-so a later change to the env takes effect only on the next application
-start.
+Each interval, the TTL, the batch and `stop_wait_ms` must be positive
+integers, and `renew_interval_ms` must be below `ttl_ms`; otherwise the
+`gakudan` application refuses to start with `{bad_lease_config, ...}`.
+The values are read once, when the application starts, so a later change
+to the env takes effect only on the next application start.
 
 `owner_id` identifies this node across the shared store. Configure a stable
 value per node for production; the default combines `node()` with a per-boot
-token, which is fine when nodes have distinct names.
+token, which is fine when nodes have distinct names. It is read on first use
+and kept for the life of the VM, so changing it needs a VM restart.
 """.
 
 -export([
@@ -36,13 +38,15 @@ token, which is fine when nodes have distinct names.
     ttl_ms/0,
     renew_interval_ms/0,
     claim_interval_ms/0,
-    claim_batch/0
+    claim_batch/0,
+    stop_wait_ms/0
 ]).
 
 -define(DEFAULT_TTL_MS, 30000).
 -define(DEFAULT_RENEW_MS, 10000).
 -define(DEFAULT_CLAIM_MS, 15000).
 -define(DEFAULT_BATCH, 50).
+-define(DEFAULT_STOP_WAIT_MS, 5000).
 
 -spec enabled() -> boolean().
 enabled() -> setting(enabled).
@@ -76,6 +80,9 @@ claim_interval_ms() -> setting(claim_interval_ms).
 -spec claim_batch() -> pos_integer().
 claim_batch() -> setting(claim_batch).
 
+-spec stop_wait_ms() -> pos_integer().
+stop_wait_ms() -> setting(stop_wait_ms).
+
 setting(Key) ->
     Settings =
         case persistent_term:get({?MODULE, settings}, undefined) of
@@ -108,7 +115,8 @@ defaults() ->
         ttl_ms => ?DEFAULT_TTL_MS,
         renew_interval_ms => ?DEFAULT_RENEW_MS,
         claim_interval_ms => ?DEFAULT_CLAIM_MS,
-        claim_batch => ?DEFAULT_BATCH
+        claim_batch => ?DEFAULT_BATCH,
+        stop_wait_ms => ?DEFAULT_STOP_WAIT_MS
     }.
 
 -spec owner_id() -> gakudan_checkpointer:owner_id().
