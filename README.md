@@ -481,7 +481,8 @@ migrate on their own. `owner_id` is only a readable prefix: each VM adds
 a random token, so a restarted or duplicated node never shares an id.
 
 The lease settings are checked and kept once, when the `gakudan`
-application starts. A bad value stops the application from starting, and
+application starts. With leasing enabled, a bad value stops the
+application from starting, and
 a change made at runtime takes effect only on the next start.
 
 ## Streaming

@@ -53,7 +53,7 @@ handle_info(claim, State) ->
     work(State#{claim_due := true});
 handle_info({handover, Sup, Snapshot}, #{waiting := Waiting} = State) ->
     Ref = monitor(process, Sup),
-    Timer = erlang:send_after(gakudan_lease:ttl_ms(), self(), {handover_timeout, Ref}),
+    Timer = erlang:send_after(gakudan_lease:ttl_ms(), self(), {handover_timeout, Ref, Sup}),
     {noreply, State#{waiting := Waiting#{Ref => {Snapshot, Timer}}}};
 handle_info({'DOWN', Ref, process, Sup, _}, #{waiting := Waiting, ready := Ready} = State) ->
     case maps:take(Ref, Waiting) of
@@ -63,10 +63,11 @@ handle_info({'DOWN', Ref, process, Sup, _}, #{waiting := Waiting, ready := Ready
         error ->
             {noreply, State}
     end;
-handle_info({handover_timeout, Ref}, #{waiting := Waiting} = State) ->
+handle_info({handover_timeout, Ref, Sup}, #{waiting := Waiting} = State) ->
     case maps:take(Ref, Waiting) of
         {{Snapshot, _}, Rest} ->
             demonitor(Ref, [flush]),
+            signal_stale(Sup, maps:get(run_id, Snapshot, undefined)),
             failed(Snapshot, {error, stale_run_alive}),
             {noreply, State#{waiting := Rest}};
         error ->
@@ -278,8 +279,18 @@ stop_copy(Server, Sup, Statem, #{run_id := RunId} = Snapshot, Handle) ->
         {'DOWN', Ref, process, Sup, _} -> still_active(Handle, RunId)
     after gakudan_lease:stop_wait_ms() ->
         demonitor(Ref, [flush]),
+        signal_stale(Sup, RunId),
         Server ! {handover, Sup, Snapshot},
         handover
+    end.
+
+%% A statem restarted under one_for_all since it was signalled lost the signal
+%% with its old pid. This node owns the row now, so no renew would fence it:
+%% signal the copy's current statem again.
+signal_stale(Sup, RunId) ->
+    case gakudan_registry:lookup(RunId) of
+        {ok, #{run_sup := Sup, run_statem := Statem}} -> Statem ! gakudan_lease_lost;
+        _ -> ok
     end.
 
 %% A copy that was already stopping ignores the lease-lost signal and saves

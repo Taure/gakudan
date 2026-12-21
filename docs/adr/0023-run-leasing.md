@@ -137,7 +137,10 @@ hours. Until then the row shows the stale state, and if this node dies, the
 next claim resumes from it. The same happens when the claimed snapshot is
 dropped: the copy outlives the handover's one-TTL wait, the lease server
 restarts with handovers queued, or the checkpointer cannot be initialised
-when they are due (the last two log the run ids). Its LLM step and
+when they are due (the last two log the run ids). A stale copy that was
+already stopping saves its final status after the claim; that status then
+replaces the other node's progress for good, since the resume is refused as
+`stale_run_finished` and no resumed copy saves over it. Its LLM step and
 tool-result rows stay in the ledger (they carry no owner check) and become the
 history the resumed copy replays, on top of any external side effects. A
 per-claim epoch checked on every write would close the window.
@@ -167,7 +170,7 @@ today.
 ```
 
 The intervals, the TTL, the batch and `stop_wait_ms` must be positive
-integers no larger than 2^32 - 1 (the longest timer the VM accepts), and
+integers no larger than 2^32 - 1 (a policy cap), and
 `owner_id` a non-empty binary of at most 200 bytes, leaving room for the
 token in the 255-character column.
 `renew_interval_ms` must be below `ttl_ms`, or every lease lapses between

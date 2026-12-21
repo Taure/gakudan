@@ -111,14 +111,22 @@ owner_id() ->
         end
     end.
 
+nameless_handover_test_() ->
+    {spawn, ?_test(with_registry(fun nameless_handover/0))}.
+
+handover_settled_test_() ->
+    {spawn, ?_test(with_registry(fun handover_settled/0))}.
+
+restarted_statem_test_() ->
+    {spawn, {timeout, 30, ?_test(restarted_statem())}}.
+
 %% A handover whose snapshot has no run id is dropped, not a server crash.
-nameless_handover_test() ->
-    {ok, _} = application:ensure_all_started(telemetry),
+nameless_handover() ->
     Ref = make_ref(),
     State = #{waiting => #{Ref => {#{}, undefined}}, ready => []},
     ?assertEqual(
         {noreply, State#{waiting := #{}}},
-        gakudan_lease_server:handle_info({handover_timeout, Ref}, State)
+        gakudan_lease_server:handle_info({handover_timeout, Ref, self()}, State)
     ).
 
 %% Messages for a handover that is no longer queued are ignored.
@@ -129,12 +137,13 @@ stray_handover_messages_test() ->
         gakudan_lease_server:handle_info({'DOWN', make_ref(), process, self(), normal}, State)
     ),
     ?assertEqual(
-        {noreply, State}, gakudan_lease_server:handle_info({handover_timeout, make_ref()}, State)
+        {noreply, State},
+        gakudan_lease_server:handle_info({handover_timeout, make_ref(), self()}, State)
     ).
 
-%% A settled handover leaves no timer or monitor behind.
-handover_settled_test() ->
-    {ok, _} = application:ensure_all_started(telemetry),
+%% A settled handover leaves no timer or monitor behind. On timeout the copy's
+%% current statem is signalled again, and a newer copy is left alone.
+handover_settled() ->
     Snap = snapshot(~"lease-x", idle),
     Base = #{ready => [], claimer => self(), claim_due => false},
     Timer = erlang:send_after(60_000, self(), never),
@@ -146,20 +155,83 @@ handover_settled_test() ->
         )
     ),
     ?assertEqual(false, erlang:read_timer(Timer)),
-    Idle = spawn(fun() ->
-        receive
-            stop -> ok
-        end
-    end),
-    Mon = monitor(process, Idle),
+    Sup = idle(),
+    Newer = idle(),
+    ok = gakudan_registry:register(~"lease-x", Sup, self(), Sup, Sup),
+    Mon = monitor(process, Sup),
     ?assertMatch(
         {noreply, #{waiting := #{}}},
         gakudan_lease_server:handle_info(
-            {handover_timeout, Mon}, Base#{waiting => #{Mon => {Snap, undefined}}}
+            {handover_timeout, Mon, Sup}, Base#{waiting => #{Mon => {Snap, undefined}}}
         )
     ),
     ?assertNot(erlang:demonitor(Mon, [info])),
-    Idle ! stop.
+    ?assertEqual(lost, lease_lost()),
+    ok = gakudan_registry:register(~"lease-x", Newer, self(), Newer, Newer),
+    Ref = make_ref(),
+    gakudan_lease_server:handle_info(
+        {handover_timeout, Ref, Sup}, Base#{waiting => #{Ref => {Snap, undefined}}}
+    ),
+    ?assertEqual(none, lease_lost()),
+    Sup ! stop,
+    Newer ! stop.
+
+%% The stale copy's statem restarted under one_for_all after it was looked
+%% up, so the first signal went to a dead pid. The claim signals the current
+%% statem before handing over, and the run is resumed once the copy stops.
+restarted_statem() ->
+    Sup = spawn_link(fun() ->
+        receive
+            gakudan_lease_lost -> ok
+        end
+    end),
+    Dead = spawn(fun() -> ok end),
+    Events = claim(
+        [(snapshot(~"lease-r", idle))#{prior_owner => ~"node-o"}],
+        fun() ->
+            Restart = spawn_link(fun() ->
+                receive
+                    {log, #{msg := {report, #{event := gakudan_lease_stale_run}}}} ->
+                        ok = gakudan_registry:register(~"lease-r", Sup, Sup, Sup, Sup)
+                end
+            end),
+            ok = logger:add_handler(restart_watch, ?MODULE, #{config => #{report => Restart}}),
+            ok = gakudan_registry:register(~"lease-r", Sup, Dead, Sup, Sup)
+        end,
+        fun() ->
+            _ = logger:remove_handler(restart_watch),
+            receive
+                {succeeded, _, _, #{run_id := ~"lease-r"}} = E -> self() ! E
+            after 5000 -> error(not_resumed)
+            end
+        end
+    ),
+    ?assertNot(is_process_alive(Sup)),
+    ?assertMatch([_], [E || {succeeded, _, _, _} = E <- Events]).
+
+with_registry(Fun) ->
+    clean(),
+    {ok, _} = application:ensure_all_started(telemetry),
+    {ok, Registry} = gakudan_registry:start_link(),
+    try
+        Fun()
+    after
+        unlink(Registry),
+        reap(Registry)
+    end.
+
+idle() ->
+    spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end).
+
+lease_lost() ->
+    receive
+        gakudan_lease_lost -> lost
+    after 100 -> none
+    end.
 
 renew_not_blocked() ->
     clean(),

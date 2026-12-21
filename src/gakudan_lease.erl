@@ -126,7 +126,7 @@ stop_wait(#{stop_wait_ms := _}, Settings) ->
 stop_wait(_Config, #{ttl_ms := Ttl, stop_wait_ms := Wait} = Settings) ->
     Settings#{stop_wait_ms := min(Wait, Ttl div 2)}.
 
-%% The cap is the longest timeout `erlang:send_after/3` accepts.
+%% A policy cap, at the 32-bit timeout older OTP releases accept.
 read(Config, Key) ->
     case maps:get(Key, Config, maps:get(Key, defaults())) of
         N when is_integer(N), N > 0, N =< 16#FFFFFFFF -> N;
