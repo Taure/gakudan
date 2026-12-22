@@ -145,6 +145,14 @@ tool-result rows stay in the ledger (they carry no owner check) and become the
 history the resumed copy replays, on top of any external side effects. A
 per-claim epoch checked on every write would close the window.
 
+Known gap: the re-signal before a handover reaches a copy's statem only if the
+registry names it. A statem restarted under `one_for_all` unregisters as it
+stops and registers again only in its new `init`; a re-check that falls in
+between finds no live entry and signals nothing, and so does one that finds
+the pid of a statem killed before its `terminate` ran. That copy then runs on
+under this node's renews, as in #98. A fence kept in the registry, which
+`register/5` refuses for the copy's supervisor, would close it (#102).
+
 ### Where it runs
 
 A new supervised singleton, `gakudan_lease_server`, started under

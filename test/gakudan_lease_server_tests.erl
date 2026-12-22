@@ -85,13 +85,15 @@ sensitive_test_() ->
 owner_id_test_() ->
     {spawn, ?_test(owner_id())}.
 
-%% The id ends in a random per-VM token, so two VMs never share one.
+%% The id ends in a random per-VM token, so two VMs never share one. Freezing
+%% the settings draws it, so every later caller gets the same id.
 owner_id() ->
     Saved = persistent_term:get({gakudan_lease, owner_id}, undefined),
     Fresh = fun(Lease) ->
         application:set_env(gakudan, lease, Lease),
         _ = persistent_term:erase({gakudan_lease, owner_id}),
-        gakudan_lease:owner_id()
+        ok = gakudan_lease:freeze(),
+        persistent_term:get({gakudan_lease, owner_id})
     end,
     Node = atom_to_binary(node()),
     try
@@ -105,6 +107,7 @@ owner_id() ->
         )
     after
         application:unset_env(gakudan, lease),
+        persistent_term:erase({gakudan_lease, settings}),
         case Saved of
             undefined -> persistent_term:erase({gakudan_lease, owner_id});
             _ -> persistent_term:put({gakudan_lease, owner_id}, Saved)
@@ -320,6 +323,10 @@ bad_config() ->
         ?assertMatch(
             {error, {bad_lease_config, owner_id, _}},
             Refused(#{enabled => true, owner_id => binary:copy(~"a", 201)})
+        ),
+        ?assertEqual(
+            {error, {bad_lease_config, owner_id, <<"a", 255>>}},
+            Refused(#{enabled => true, owner_id => <<"a", 255>>})
         ),
         ?assertEqual(ok, Refused(#{enabled => true, owner_id => binary:copy(~"a", 200)})),
         ?assertEqual(ok, Refused(#{enabled => false, ttl_ms => ~"30000"})),

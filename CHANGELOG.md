@@ -24,6 +24,29 @@ and gakudan uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before, it ended without a trace, and the tool calls of that turn were lost
   to the next one.
 
+### Changed
+
+- **A stale local copy of a run is fenced after another node reclaims its
+  lease** (ADR 0023, #98, #101). A claim now tells the lease server who held
+  the run before (`prior_owner`). If this node held it and still runs a
+  copy, the copy is signalled to stop and the run is handed over once it
+  has, instead of two copies writing the same row. A slow copy is handed
+  over after `stop_wait_ms` rather than having its lease released. A copy
+  whose statem is mid-restart can still miss the signal (#102).
+  Upgrade:
+  - `owner_id` is now only a prefix: the stored id is `<prefix>-<32 hex>`,
+    drawn once per VM, so it changes on every VM start. Queries or alerts
+    that match `owner_id = 'node-a'` need `LIKE 'node-a-%'`.
+  - With leasing on, an `owner_id` that is not non-empty UTF-8 of at most
+    200 bytes stops `gakudan` from starting with
+    `{bad_lease_config, owner_id, _}`. A charlist such as `"node-a"` was
+    silently replaced by the default before. Without `owner_id`, the node
+    name is the prefix and must fit the same limit.
+  - A custom checkpointer backend that leases must set `prior_owner` in
+    what `claim_runs/3` returns and implement `renew_leases/4`. Without
+    `prior_owner`, a run still live on the claiming node is treated as
+    stale and restarted.
+
 ### Security
 
 - **A cached tool result is replayed only for the same call** (ADR 0009,

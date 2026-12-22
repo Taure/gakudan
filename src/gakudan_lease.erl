@@ -26,11 +26,11 @@ refuses to start with `{bad_lease_config, ...}`. The values are read once,
 when the application starts, so a later change to the env takes effect only
 on the next application start.
 
-The node's id in the shared store is the `owner_id` prefix (a non-empty
-binary of at most 200 bytes, default `node()`) followed by a random token
-drawn once per VM. No two VMs share an id, even with the same name or prefix,
-so a restarted or partitioned VM never matches a lease another VM holds. The
-id is made on first use and kept for the life of the VM.
+The node's id in the shared store is the `owner_id` prefix (non-empty UTF-8
+of at most 200 bytes, default `node()`) followed by a random token drawn once
+per VM. No two VMs share an id, even with the same name or prefix, so a
+restarted or partitioned VM never matches a lease another VM holds. The first
+`freeze/0` draws the id, before any run can ask for it, and the VM keeps it.
 """.
 
 -export([
@@ -65,7 +65,9 @@ reaches neither the lease server nor the runs, even when the server restarts.
 -spec freeze() -> ok | {error, term()}.
 freeze() ->
     try
-        persistent_term:put({?MODULE, settings}, settings(config()))
+        persistent_term:put({?MODULE, settings}, settings(config())),
+        _ = owner_id(),
+        ok
     catch
         error:{bad_lease_config, _} = Reason -> {error, Reason};
         error:{bad_lease_config, _, _} = Reason -> {error, Reason}
@@ -102,23 +104,27 @@ settings(#{enabled := true} = Config) ->
         #{stop_wait_ms := Wait, ttl_ms := Ttl} when Wait >= Ttl ->
             error({bad_lease_config, stop_wait_not_below_ttl});
         _ ->
-            _ = owner_prefix(Config),
-            Settings#{enabled => true}
+            Settings#{enabled => true, owner_prefix => owner_prefix(Config)}
     end;
 settings(Config) when is_map(Config) ->
-    (defaults())#{enabled => false};
+    (defaults())#{enabled => false, owner_prefix => atom_to_binary(node(), utf8)};
 settings(Config) ->
     error({bad_lease_config, lease, Config}).
 
-%% 200 bytes leaves room for the token in the store's 255-character column.
-owner_prefix(#{owner_id := Prefix}) when
-    is_binary(Prefix), byte_size(Prefix) > 0, byte_size(Prefix) =< 200
-->
-    Prefix;
-owner_prefix(#{owner_id := Bad}) ->
-    error({bad_lease_config, owner_id, Bad});
+owner_prefix(#{owner_id := Prefix}) ->
+    checked(Prefix);
 owner_prefix(_Config) ->
-    atom_to_binary(node(), utf8).
+    checked(atom_to_binary(node(), utf8)).
+
+%% 200 bytes leaves room for the token in the store's 255-character column,
+%% and the store refuses bytes that are not UTF-8. A long node name counts too.
+checked(Prefix) when is_binary(Prefix), byte_size(Prefix) > 0, byte_size(Prefix) =< 200 ->
+    case unicode:characters_to_binary(Prefix) of
+        Prefix -> Prefix;
+        _ -> error({bad_lease_config, owner_id, Prefix})
+    end;
+checked(Bad) ->
+    error({bad_lease_config, owner_id, Bad}).
 
 %% Unless configured, the stop wait fits inside a short TTL.
 stop_wait(#{stop_wait_ms := _}, Settings) ->
@@ -146,7 +152,7 @@ defaults() ->
 owner_id() ->
     case persistent_term:get({?MODULE, owner_id}, undefined) of
         undefined ->
-            Id = new_owner_id(),
+            Id = new_owner_id(setting(owner_prefix)),
             persistent_term:put({?MODULE, owner_id}, Id),
             Id;
         Id ->
@@ -155,12 +161,6 @@ owner_id() ->
 
 %% The token is random, not a counter: a counter restarts at the same value
 %% in every fresh VM.
-new_owner_id() ->
-    Prefix =
-        try
-            owner_prefix(config())
-        catch
-            error:{bad_lease_config, owner_id, _} -> atom_to_binary(node(), utf8)
-        end,
+new_owner_id(Prefix) ->
     Token = binary:encode_hex(crypto:strong_rand_bytes(16), lowercase),
     <<Prefix/binary, "-", Token/binary>>.
