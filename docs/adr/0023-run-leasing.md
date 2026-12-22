@@ -42,8 +42,12 @@ off by default; single-node deployments are unchanged.
 
 ### Ownership model
 
-- Each node has a stable `owner_id` (default `node()` plus a per-boot token, so
-  a restarted VM never matches a pre-crash lease). Configurable.
+- Each VM has an `owner_id`: a readable prefix (`node()` unless configured)
+  plus 16 random bytes drawn once per VM. The token is random, not a counter:
+  `erlang:unique_integer/1` returns the same value in every fresh VM, so nodes
+  without distribution (all `nonode@nohost`) and a restarted VM would share an
+  id and pass each other's owner checks. A configured `owner_id` is only the
+  prefix, so it cannot make two VMs share an id either.
 - A run row gains two nullable columns: `owner_id` and `lease_expires_at`.
   Nullable keeps the migration a safe alter and leaves existing single-node
   rows claimable (NULL owner).
@@ -85,18 +89,69 @@ A slow or partitioned owner whose lease expires can have its run claimed by a
 second node while the first still believes it owns it. To prevent two live
 copies diverging, **every snapshot write is ownership-conditional** when
 leasing is on. `run_snapshot()` gains an optional `owner => binary()` field;
-the kura backend writes with
-`UPDATE ... WHERE run_id = ? AND owner_id = ? AND lease_expires_at > now()`.
-Zero rows affected means the lease was lost, so `save_snapshot/2` returns the
-new `{error, lease_lost}`. The run statem treats `lease_lost` as a fence: it
-stops the run locally **without** marking it failed in the store (another node
-owns it now) and emits telemetry.
+the kura backend locks the run row `FOR UPDATE` and refuses the write when
+the row is owned by another node, so `save_snapshot/2` returns the new
+`{error, lease_lost}`. Expiry is not checked: an owner whose lease lapsed can
+still write while no other node has claimed the run. The run statem treats
+`lease_lost` as a fence: it stops the run locally **without** marking it
+failed in the store (another node owns it now) and emits telemetry.
 
 This composes with the existing exactly-once guarantees: even a brief overlap
 cannot double-fire side effects, because tool results are replayed from the
 append-only ledger by step id (ADR 0009) and steps are idempotent (ADR 0004).
 The layered defence is: lease for ownership, conditional write for fencing,
 idempotent replay for exactly-once side effects.
+
+`owner_id` changes only per boot, so the store cannot tell a stale copy of a
+run from a fresh claim by the same node. A claim only returns runs whose lease
+lapsed, and each claimed snapshot carries `prior_owner`, the row's owner
+before the claim. When the claimed run is still live on the claiming node:
+
+- If `prior_owner` is this node, no other node took the run in between (an
+  owned write refuses a non-owner), so the live copy is current and keeps
+  running. Its renew was only late.
+- Otherwise another owner may have moved the run on. The lease server stops
+  the local copy through the lease-lost path, which never writes, re-reads the
+  row and resumes the run from the claimed snapshot only if it is still
+  active. A copy slow to stop (usually blocked in a database call) is handed
+  to the lease server after 5 s, so the batch moves on. The server watches
+  the copy for up to one TTL and, once it exits, queues the claimed snapshot
+  for its next worker. That worker is the only process that resumes runs, so
+  the handover and later claims never start the same run twice: it skips a
+  run registered again by another supervisor by then, and otherwise does the
+  same re-read and resume. The copy stays registered meanwhile, so this node
+  keeps renewing the lease and no other node takes the run. A backend that
+  does not set `prior_owner` gets this branch. The wait before the handover
+  is `stop_wait_ms` (default 5000, or half the TTL if that is shorter).
+
+Nothing renews a claimed run until it is registered, so the lease server
+renews each one just before resuming it and skips a run another node has
+taken meanwhile.
+
+Residual: a stale copy keeps running until it handles the lease-lost signal,
+which is later the further down the claim batch it is. Its snapshot writes in
+that window pass the owner check and stay in the row until the resumed copy
+next saves (the resume uses the claimed snapshot, not the row). A run resumed
+`idle` or `awaiting_human` does not save until it moves on, which can be
+hours. Until then the row shows the stale state, and if this node dies, the
+next claim resumes from it. The same happens when the claimed snapshot is
+dropped: the copy outlives the handover's one-TTL wait, the lease server
+restarts with handovers queued, or the checkpointer cannot be initialised
+when they are due (the last two log the run ids). A stale copy that was
+already stopping saves its final status after the claim; that status then
+replaces the other node's progress for good, since the resume is refused as
+`stale_run_finished` and no resumed copy saves over it. Its LLM step and
+tool-result rows stay in the ledger (they carry no owner check) and become the
+history the resumed copy replays, on top of any external side effects. A
+per-claim epoch checked on every write would close the window.
+
+Known gap: the re-signal before a handover reaches a copy's statem only if the
+registry names it. A statem restarted under `one_for_all` unregisters as it
+stops and registers again only in its new `init`; a re-check that falls in
+between finds no live entry and signals nothing, and so does one that finds
+the pid of a statem killed before its `terminate` ran. That copy then runs on
+under this node's renews, as in #98. A fence kept in the registry, which
+`register/5` refuses for the copy's supervisor, would close it (#102).
 
 ### Where it runs
 
@@ -113,13 +168,32 @@ today.
 ```erlang
 {lease, #{
     enabled => true,
-    owner_id => ~"node-a",        % default: node() + boot token
+    owner_id => ~"node-a",        % id prefix; default: node()
     ttl_ms => 30000,
     renew_interval_ms => 10000,
     claim_interval_ms => 15000,
-    claim_batch => 50
+    claim_batch => 50,
+    stop_wait_ms => 5000
 }}
 ```
+
+The intervals, the TTL, the batch and `stop_wait_ms` must be positive
+integers no larger than 2^32 - 1 (a policy cap), and
+`owner_id` a non-empty binary of at most 200 bytes, leaving room for the
+token in the 255-character column.
+`renew_interval_ms` must be below `ttl_ms`, or every lease lapses between
+renews, and so must `stop_wait_ms`, or the rest of a claim batch lapses while
+the claim waits on one stale copy. When leasing is enabled, the `gakudan`
+application refuses to start on a bad value with `{bad_lease_config, Key,
+Value}`, `{bad_lease_config, renew_interval_not_below_ttl}` or
+`{bad_lease_config, stop_wait_not_below_ttl}`; a `lease` env that is not a
+map gives `{bad_lease_config, lease, Value}`. The settings, `enabled`
+included, are validated and kept once per application start, so a value set
+at runtime reaches neither the lease server (even when it restarts) nor the
+runs; a change takes effect on the next application start.
+
+A claim backend must also implement `renew_leases/4`; the lease server renews
+each claimed run before resuming it.
 
 ### Schema + telemetry
 

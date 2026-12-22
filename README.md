@@ -466,18 +466,24 @@ Postgres-class backend - it relies on `FOR UPDATE SKIP LOCKED`):
     }}},
     {lease, #{
         enabled => true,
-        owner_id => ~"node-a",        % default: node() + a per-boot token
+        owner_id => ~"node-a",        % id prefix; default: node()
         ttl_ms => 30000,
         renew_interval_ms => 10000,
         claim_interval_ms => 15000,
-        claim_batch => 50
+        claim_batch => 50,
+        stop_wait_ms => 5000          % wait for a stale local copy to stop
     }}
 ]}.
 ```
 
 Run new agents on whichever node a load balancer picks; orphaned runs
-migrate on their own. Configure a stable `owner_id` per node in
-production.
+migrate on their own. `owner_id` is only a readable prefix: each VM adds
+a random token, so a restarted or duplicated node never shares an id.
+
+The lease settings are checked and kept once, when the `gakudan`
+application starts. With leasing enabled, a bad value stops the
+application from starting, and a change made at runtime takes effect only
+on the next start.
 
 ## Streaming
 

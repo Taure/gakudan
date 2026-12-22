@@ -37,9 +37,10 @@ start_link() ->
 register(RunId, RunSup, RunStatem, Blackboard, Stream) ->
     gen_server:call(?MODULE, {register, RunId, RunSup, RunStatem, Blackboard, Stream}).
 
+%% Called from the run statem: only the caller's own entry is removed.
 -spec unregister(gakudan:run_id()) -> ok.
 unregister(RunId) ->
-    gen_server:cast(?MODULE, {unregister, RunId}).
+    gen_server:cast(?MODULE, {unregister, RunId, self()}).
 
 -spec lookup(gakudan:run_id()) -> {ok, entry()} | {error, not_found}.
 lookup(RunId) ->
@@ -127,8 +128,10 @@ handle_call({register, RunId, RunSup, RunStatem, Blackboard, Stream}, _From, Sta
     NewState = State#{RunSup => RunId},
     {reply, ok, NewState}.
 
-handle_cast({unregister, RunId}, State) ->
-    true = ets:delete(?TAB, RunId),
+%% Delete only the caller's own entry: a stopped run's late unregister or
+%% DOWN must not remove a newer registration of the same run id.
+handle_cast({unregister, RunId, Statem}, State) ->
+    _ = ets:select_delete(?TAB, [{{RunId, #{run_statem => Statem}}, [], [true]}]),
     {noreply, State}.
 
 handle_info({'DOWN', _MonRef, process, Pid, _Reason}, State) ->
@@ -139,7 +142,7 @@ handle_info({'DOWN', _MonRef, process, Pid, _Reason}, State) ->
     _ = ets:select_delete(?LLM_TAB, [{{'_', '_', Pid}, [], [true]}]),
     case maps:take(Pid, maps:remove({mon, Pid}, State)) of
         {RunId, NewState} ->
-            true = ets:delete(?TAB, RunId),
+            _ = ets:select_delete(?TAB, [{{RunId, #{run_sup => Pid}}, [], [true]}]),
             {noreply, NewState};
         error ->
             {noreply, maps:remove({mon, Pid}, State)}

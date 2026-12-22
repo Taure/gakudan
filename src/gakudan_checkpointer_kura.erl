@@ -476,7 +476,7 @@ attempt(#{repo := Repo} = State, #{owner := Owner, ttl := Ttl} = Ctx, RunId, Mod
     Fun = fun() ->
         Q0 = kura_query:where(kura_query:from(gakudan_run_schema), {run_id, '=', RunId}),
         Q1 = kura_query:where(claimable(Q0, utc_now()), {mac, is_not_nil}),
-        Q2 = kura_query:select_expr(Q1, columns(State, snapshot)),
+        Q2 = kura_query:select_expr(Q1, [{owner_id, owner_id} | columns(State, snapshot)]),
         Q = kura_query:lock(Q2, ~"FOR UPDATE SKIP LOCKED"),
         case kura_repo_worker:all(Repo, Q) of
             {ok, []} ->
@@ -486,7 +486,7 @@ attempt(#{repo := Repo} = State, #{owner := Owner, ttl := Ttl} = Ctx, RunId, Mod
                 case judge(State, Row, Mode) of
                     {ok, Snap} ->
                         ok = set_owner(Repo, RunId, Owner, Expires),
-                        {done, {ok, Snap}};
+                        {done, {ok, Snap#{prior_owner => prior_owner(Row)}}};
                     {error, Reason} ->
                         ok = set_owner(Repo, RunId, ?REFUSED_OWNER, Expires),
                         {done, {refused, Reason}}
@@ -511,6 +511,9 @@ transact(Repo, Fun) ->
         {error, _} = Err -> Err;
         Other -> {error, {transaction_failed, Other}}
     end.
+
+prior_owner(#{owner_id := Owner}) when is_binary(Owner) -> Owner;
+prior_owner(_Row) -> undefined.
 
 judge(_State, _Row, too_large) -> {error, snapshot_too_large};
 judge(State, Row, read) -> open_snapshot(State, Row).
