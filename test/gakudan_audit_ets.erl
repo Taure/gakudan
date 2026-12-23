@@ -13,7 +13,7 @@ new() ->
 ensure_table(Name) ->
     case ets:whereis(Name) of
         undefined ->
-            ets:new(Name, [named_table, public, ordered_set, {heir, whereis(init), undefined}]);
+            ets:new(Name, [named_table, public, ordered_set, {heir, init_pid(), undefined}]);
         _Tid ->
             ok
     end,
@@ -47,3 +47,8 @@ events(#{tab := Tab}, RunId) ->
 
 all(#{tab := Tab}) ->
     [E || {_K, _R, E} <- ets:tab2list(Tab)].
+
+init_pid() ->
+    case whereis(init) of
+        Pid when is_pid(Pid) -> Pid
+    end.

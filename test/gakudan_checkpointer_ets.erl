@@ -26,7 +26,7 @@ new() ->
 ensure_table(Name) ->
     case ets:whereis(Name) of
         undefined ->
-            ets:new(Name, [named_table, public, set, {heir, whereis(init), undefined}]);
+            ets:new(Name, [named_table, public, set, {heir, init_pid(), undefined}]);
         Tid ->
             Tid
     end,
@@ -90,4 +90,9 @@ load_tool_result(#{tools := Tab}, RunId, ToolStepId) ->
     case ets:lookup(Tab, {RunId, ToolStepId}) of
         [{_, Record}] -> {ok, Record};
         [] -> {error, not_found}
+    end.
+
+init_pid() ->
+    case whereis(init) of
+        Pid when is_pid(Pid) -> Pid
     end.

@@ -388,7 +388,7 @@ bad_auth_fails_before_start(_Config) ->
         {{bearer, Token}, bearer},
         {{bearer, 42}, bearer},
         {{bearer, <<>>}, bearer},
-        {{bearer, {env, [$A | $B]}}, bearer},
+        {{bearer, {env, gakudan_test_typing:improper($A, $B)}}, bearer},
         {{bearer, {env, some_atom}}, bearer},
         {Oauth(#{client_secret => Token}), client_secret},
         {Oauth(#{}), client_secret},
@@ -399,7 +399,9 @@ bad_auth_fails_before_start(_Config) ->
         [
             ?assertEqual(
                 {error, {bad_auth, Field}},
-                gakudan_mcp_client:start_link(#{base_url => Url, auth => Auth})
+                gakudan_mcp_client:start_link(#{
+                    base_url => Url, auth => gakudan_test_typing:ill_typed(Auth)
+                })
             )
          || {Auth, Field} <- Cases
         ]
@@ -514,7 +516,7 @@ error_payloads_are_bounded(_Config) ->
     Big = binary:copy(~"x", 4096),
     {ok, Http} = mcp_stub_server:start(fun(_) -> {500, Big} end),
     {error, {handshake_failed, {http_error, 500, Body}}} = start_client(Http),
-    ?assertEqual(512, byte_size(Body)),
+    ?assertMatch(<<_:512/binary>>, Body),
     mcp_stub_server:stop(Http),
     Default = default_handler(),
     {ok, Rpc} = mcp_stub_server:start(fun
@@ -525,7 +527,7 @@ error_payloads_are_bounded(_Config) ->
     end),
     {ok, Pid} = start_client(Rpc),
     {error, {rpc_error, -1, Message}} = gakudan_mcp_client:call_tool(Pid, ~"echo", #{}),
-    ?assertEqual(512, byte_size(Message)),
+    ?assertMatch(<<_:512/binary>>, Message),
     gakudan_mcp_client:stop(Pid),
     mcp_stub_server:stop(Rpc),
     {ok, Token} = mcp_stub_server:start(fun
@@ -538,7 +540,7 @@ error_payloads_are_bounded(_Config) ->
             base_url => Url,
             auth => {oauth2, #{token_url => Url, client_id => ~"c", client_secret => ~"s"}}
         }),
-    ?assertEqual(512, byte_size(TBody)),
+    ?assertMatch(<<_:512/binary>>, TBody),
     mcp_stub_server:stop(Token),
     Split = <<(binary:copy(~"x", 511))/binary, "\x{e5}\x{e5}"/utf8>>,
     {ok, Utf8} = mcp_stub_server:start(fun(_) -> {500, Split} end),

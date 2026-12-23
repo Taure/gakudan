@@ -56,7 +56,7 @@ fresh_registry() ->
     case whereis(gakudan_registry) of
         undefined ->
             ok;
-        Old ->
+        Old when is_pid(Old) ->
             unlink(Old),
             Ref = monitor(process, Old),
             exit(Old, kill),
@@ -74,12 +74,12 @@ kill(Pid) ->
 reaped(_Pid, 0) ->
     error(not_reaped);
 reaped(Pid, N) ->
-    case maps:is_key(Pid, sys:get_state(gakudan_registry)) of
-        false ->
-            ok;
-        true ->
+    case sys:get_state(gakudan_registry) of
+        #{Pid := _} ->
             timer:sleep(10),
-            reaped(Pid, N - 1)
+            reaped(Pid, N - 1);
+        #{} ->
+            ok
     end.
 
 idle() ->

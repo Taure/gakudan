@@ -668,7 +668,7 @@ http_error_body_is_bounded(_Config) ->
         ?assertEqual(binary:copy(~"e", 1024), Body),
         StreamOpts = Opts#{stream_request_id => make_ref()},
         {error, {http_error, 500, SBody}} = gakudan_llm_gemini:stream_call(Req, StreamOpts, self()),
-        ?assertEqual(1024, byte_size(SBody))
+        ?assertMatch(<<_:1024/binary>>, SBody)
     after
         mcp_stub_server:stop(Server)
     end.

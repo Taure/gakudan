@@ -832,7 +832,9 @@ await_idle(N) ->
 await_register(_RunId, 0) ->
     error(no_register);
 await_register(RunId, N) ->
-    {messages, Queued} = process_info(whereis(gakudan_registry), messages),
+    Registry = whereis(gakudan_registry),
+    true = is_pid(Registry),
+    {messages, Queued} = process_info(Registry, messages),
     case [M || {'$gen_call', _, {register, Id, _, _, _, _}} = M <- Queued, Id =:= RunId] of
         [_ | _] ->
             ok;
