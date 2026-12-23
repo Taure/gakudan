@@ -8,7 +8,8 @@
     invalid_structured_output_records_failure/1,
     structured_output_from_json_text/1,
     fanout_keeps_every_reviewers_finding/1,
-    tools_run_before_structured_output/1
+    tools_run_before_structured_output/1,
+    coercing_validator_keeps_model_json_in_transcript/1
 ]).
 
 all() ->
@@ -17,7 +18,8 @@ all() ->
         invalid_structured_output_records_failure,
         structured_output_from_json_text,
         fanout_keeps_every_reviewers_finding,
-        tools_run_before_structured_output
+        tools_run_before_structured_output,
+        coercing_validator_keeps_model_json_in_transcript
     ].
 
 init_per_suite(Config) ->
@@ -53,7 +55,7 @@ invalid_structured_output_records_failure(_Config) ->
     {ok, Entries} = gakudan:await(RunId, 5000),
     {ok, BB} = gakudan_run:blackboard(RunId),
     ?assertEqual({error, not_found}, gakudan_blackboard:get(BB, structured_output)),
-    SystemTexts = [C || #{role := system, content := C} <- Entries],
+    SystemTexts = [C || #{role := system, content := C} <- Entries, is_binary(C)],
     ?assert(
         lists:any(
             fun(C) -> binary:match(C, ~"failed validation") =/= nomatch end,
@@ -117,6 +119,27 @@ tools_run_before_structured_output(_Config) ->
     {ok, _Entries} = gakudan:await(RunId, 5000),
     {ok, Findings} = gakudan:structured_outputs(RunId),
     ?assertEqual(#{agent_st => #{~"score" => 7, ~"summary" => ~"after the tool"}}, Findings),
+    ok = gakudan:stop(RunId),
+    gen_server:stop(Script).
+
+coercing_validator_keeps_model_json_in_transcript(_Config) ->
+    Name = gakudan_llm_anthropic:structured_output_tool_name(),
+    {ok, Script} = gakudan_llm_stub_script:start_link([
+        {tool_use, Name, #{~"score" => 4, ~"summary" => ~"coerced"}}
+    ]),
+    {ok, _Sup, RunId} = gakudan:start_run(#{
+        agents => [agent_coercing_mod],
+        router => {gakudan_router_round_robin, #{}},
+        llm => {gakudan_llm_stub, #{script_owner => Script}},
+        max_turns => 2
+    }),
+    ok = gakudan:send(RunId, ~"review"),
+    {ok, Entries} = gakudan:await(RunId, 5000),
+    {ok, Findings} = gakudan:structured_outputs(RunId),
+    ?assertEqual(#{agent_c => {review, 4, ~"coerced"}}, Findings),
+    [Text] = [C || #{role := {agent, agent_c}, content := C} <- Entries, is_binary(C)],
+    ?assertEqual(#{~"score" => 4, ~"summary" => ~"coerced"}, json:decode(Text)),
+    ?assertEqual([], [C || #{role := system, content := C} <- Entries]),
     ok = gakudan:stop(RunId),
     gen_server:stop(Script).
 

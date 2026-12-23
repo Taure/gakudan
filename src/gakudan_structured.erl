@@ -25,7 +25,8 @@ Recover the structured object from a response's content blocks. Returns
 `{ok, Value}`, or `{error, no_structured_output}` when neither shape is
 present (or a JSON text block fails to decode).
 """.
--spec extract([gakudan_llm:content_block()]) -> {ok, term()} | {error, no_structured_output}.
+-spec extract([gakudan_llm:content_block()]) ->
+    {ok, json:decode_value()} | {error, no_structured_output}.
 extract(Content) ->
     ToolName = gakudan_llm_anthropic:structured_output_tool_name(),
     case [In || #{type := tool_use, name := N, input := In} <- Content, N =:= ToolName] of
