@@ -70,6 +70,7 @@ init_per_suite(Config) ->
 
 end_per_suite(_Config) ->
     application:stop(gakudan),
+    application:unset_env(gakudan, default_checkpointer),
     ok.
 
 init_per_testcase(_Name, Config) ->
@@ -135,7 +136,7 @@ interrupt_then_resume(_Config) ->
     Entries = gakudan_blackboard:entries(BB),
     true = lists:any(
         fun
-            (#{role := system, content := C}) ->
+            (#{role := system, content := C}) when is_binary(C) ->
                 binary:match(C, ~"interrupted: hold") =/= nomatch;
             (_) ->
                 false
@@ -297,7 +298,7 @@ missing_credential_stops_the_run(Config) ->
 
     %% and therefore the resumer will not pick it up again on the next boot
     {ok, Active} = gakudan_checkpointer:list_active(Handle),
-    false = lists:any(fun(S) -> maps:get(run_id, S) =:= RunId end, Active).
+    false = lists:member(RunId, Active).
 
 composed_credential_absent_from_status(_Config) ->
     Key = ~"sk-ant-composed-must-not-log",
@@ -352,7 +353,7 @@ credential_survives_a_supervised_restart(_Config) ->
 
     %% run_sup is one_for_all: killing a sibling restarts the statem, which
     %% must come back still able to authenticate.
-    {stream, StreamPid, _, _} = lists:keyfind(stream, 1, supervisor:which_children(Sup)),
+    StreamPid = child(Sup, stream),
     MRef = erlang:monitor(process, StreamPid),
     exit(StreamPid, kill),
     receive
@@ -376,7 +377,7 @@ stalled_registry_does_not_kill_the_run(_Config) ->
         llm => {gakudan_llm_stub, #{script_owner => Script, api_key => ~"sk-x"}},
         max_turns => 1
     }),
-    {run_statem, Statem, _, _} = lists:keyfind(run_statem, 1, supervisor:which_children(Sup)),
+    Statem = child(Sup, run_statem),
     ok = sys:suspend(gakudan_registry),
     _ = spawn(fun() -> gakudan:send(RunId, ~"go") end),
     timer:sleep(6500),
@@ -412,7 +413,7 @@ raising_start_does_not_leak_the_credential(_Config) ->
                 agents => [agent_a_mod],
                 router => {gakudan_router_round_robin, #{}},
                 llm => {gakudan_llm_stub, #{api_key => ~"sk-must-not-survive-a-raise"}},
-                checkpointer => not_a_valid_spec
+                checkpointer => gakudan_test_typing:ill_typed(not_a_valid_spec)
             })
         catch
             _:_ -> raised
@@ -787,4 +788,10 @@ wait_until_idle_loop(RunId, Deadline) ->
                     timer:sleep(50),
                     wait_until_idle_loop(RunId, Deadline)
             end
+    end.
+
+-spec child(pid(), atom()) -> pid().
+child(Sup, Id) ->
+    case lists:keyfind(Id, 1, supervisor:which_children(Sup)) of
+        {Id, Pid, _, _} when is_pid(Pid) -> Pid
     end.

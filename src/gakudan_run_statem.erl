@@ -204,7 +204,7 @@ handle_event(internal, finish_init, initialising, Data) ->
     end;
 handle_event(internal, {finish_resume, PriorState, Restore}, initialising, Data) ->
     Data1 = register_children(Data),
-    ok = gakudan_blackboard:restore(Data1#data.blackboard, Restore),
+    ok = gakudan_blackboard:restore(bb(Data1), Restore),
     emit_run_start(Data1),
     emit_audit(Data1, run_resumed, #{mode => supervised, origin => resume_event}),
     enter_resumed(PriorState, Data1);
@@ -214,10 +214,10 @@ handle_event(enter, _Old, idle, Data) ->
 handle_event(enter, _Old, running, _Data) ->
     keep_state_and_data;
 handle_event(cast, {user_message, Msg}, idle, Data) ->
-    {ok, _} = gakudan_blackboard:append(Data#data.blackboard, user, Msg),
+    {ok, _} = gakudan_blackboard:append(bb(Data), user, Msg),
     dispatch_next_turn(Data);
 handle_event(cast, {user_message, Msg}, running, Data) ->
-    {ok, _} = gakudan_blackboard:append(Data#data.blackboard, user, Msg),
+    {ok, _} = gakudan_blackboard:append(bb(Data), user, Msg),
     keep_state_and_data;
 handle_event(info, {turn_done, Pid, Usage}, running, #data{turn_workers = TWs} = Data) when
     is_map_key(Pid, TWs)
@@ -279,7 +279,7 @@ handle_event({call, From}, status, State, _Data) ->
 handle_event({call, From}, {await, _Timeout}, idle, _Data) ->
     {keep_state_and_data, [{reply, From, {ok, []}}]};
 handle_event({call, From}, {await, _Timeout}, awaiting_human, Data) ->
-    Entries = gakudan_blackboard:entries(Data#data.blackboard),
+    Entries = gakudan_blackboard:entries(bb(Data)),
     {keep_state_and_data, [{reply, From, {ok, Entries}}]};
 handle_event({call, From}, {await, Timeout}, running, Data) ->
     TRef = erlang:start_timer(Timeout, self(), {await_timeout, From}),
@@ -303,7 +303,7 @@ handle_event({call, From}, {interrupt, Reason}, State, Data) when
     State =:= idle; State =:= running
 ->
     Body = interrupt_body(Reason),
-    {ok, _} = gakudan_blackboard:append(Data#data.blackboard, system, Body),
+    {ok, _} = gakudan_blackboard:append(bb(Data), system, Body),
     save_snapshot(awaiting_human, Data),
     emit_audit(Data, run_interrupted, #{reason => Reason}),
     {next_state, awaiting_human, Data, [{reply, From, ok}]};
@@ -311,7 +311,7 @@ handle_event({call, From}, {interrupt, _Reason}, _State, _Data) ->
     {keep_state_and_data, [{reply, From, {error, not_interruptible}}]};
 handle_event({call, From}, {resume, Payload}, awaiting_human, Data) ->
     Body = resume_body(Payload),
-    {ok, _} = gakudan_blackboard:append(Data#data.blackboard, user, Body),
+    {ok, _} = gakudan_blackboard:append(bb(Data), user, Body),
     save_snapshot(running, Data),
     emit_audit(Data, run_resumed, resume_detail(Payload)),
     {keep_state_and_data, [{reply, From, ok}, {next_event, internal, dispatch_after_resume}]};
@@ -505,7 +505,7 @@ fanout_complete(#data{fanout = #{base := Base, agents := Agents}} = Data) ->
     Data1 = Data#data{turn = Base + length(Agents), fanout = undefined},
     case Data1#data.cancelling of
         true ->
-            {ok, _} = gakudan_blackboard:append(Data1#data.blackboard, system, ~"run cancelled"),
+            {ok, _} = gakudan_blackboard:append(bb(Data1), system, ~"run cancelled"),
             go_idle(Data1#data{cancelling = false});
         false ->
             case should_continue(Data1) of
@@ -519,7 +519,7 @@ demonitor_worker(#{mon_ref := MonRef}) ->
     ok.
 
 append_turn_failure(Data, Prefix, Reason) ->
-    {ok, _} = gakudan_blackboard:append(Data#data.blackboard, system, failure_text(Prefix, Reason)),
+    {ok, _} = gakudan_blackboard:append(bb(Data), system, failure_text(Prefix, Reason)),
     ok.
 
 failure_text(Prefix, Reason) ->
@@ -551,6 +551,9 @@ register_children(Data) ->
     ),
     Data#data{blackboard = Blackboard, stream = Stream}.
 
+-spec bb(#data{}) -> pid().
+bb(#data{blackboard = BB}) when is_pid(BB) -> BB.
+
 load_active_snapshot(#data{checkpointer = undefined}) ->
     none;
 load_active_snapshot(#data{checkpointer = Handle, run_id = RunId}) ->
@@ -577,7 +580,7 @@ rehydrate(Data, Snapshot) ->
         entries => maps:get(blackboard, Snapshot, []),
         kv => maps:get(kv, Snapshot, #{})
     },
-    ok = gakudan_blackboard:restore(Data#data.blackboard, Restore),
+    ok = gakudan_blackboard:restore(bb(Data), Restore),
     Data#data{
         router_state = RouterState,
         turn = Turn,
@@ -729,7 +732,7 @@ stop_for_budget(Data, {Mod, Reason} = DenyInfo) ->
         ": ",
         io_lib:format("~p", [Reason])
     ]),
-    {ok, _} = gakudan_blackboard:append(Data#data.blackboard, system, Body),
+    {ok, _} = gakudan_blackboard:append(bb(Data), system, Body),
     Usage = budget_usage(Data),
     telemetry:execute(
         [gakudan, budget, exceeded],

@@ -33,14 +33,18 @@ jobs:
       enable-audit: true
       audit-provenance: true
       enable-coverage: true
-      enable-elp-lint: false
+      enable-elp-lint: true
       # Diff-scoped: only lines a PR changes are mutated, so this gates new
       # code without demanding a retroactive sweep of every existing test.
       # Measured baseline across the conventionally-named modules is 81.9%.
       enable-mutate: true
       mutate-diff: true
       mutate-min-score: 75
-      enable-elp-eqwalize: false
+      # Run-statem mutants crash the run, and the suites wrapped for eunit then
+      # wait out their await timeouts; 5 s per mutant reads that as a timeout.
+      mutate-args: '--timeout 20000'
+      enable-elp-eqwalize: true
+      elp-eqwalize-scope: 'all'
       enable-sbom: true
       enable-sbom-scan: true
       enable-dependency-submission: true

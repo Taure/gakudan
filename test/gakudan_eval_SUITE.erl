@@ -121,6 +121,6 @@ unknown_expectation_is_a_failure(_Config) ->
         },
         script => [{text, ~"x"}],
         input => ~"go",
-        expect => [{not_a_real_expectation, foo}]
+        expect => gakudan_test_typing:ill_typed([{not_a_real_expectation, foo}])
     }),
     [{{not_a_real_expectation, foo}, _}] = maps:get(failed, Report).

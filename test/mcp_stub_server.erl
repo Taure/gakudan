@@ -10,17 +10,20 @@
 -export([start/1, start/2, stop/1, port/1, url/1, calls/1, set_handler/2]).
 -export([init/3]).
 
+-type handler() :: fun((map()) -> term()) | fun((map(), binary()) -> term()).
+-type server() :: #{pid := pid(), port := inet:port_number(), socket := gen_tcp:socket()}.
+
 -record(state, {
     listen_socket :: gen_tcp:socket(),
-    handler :: fun((map()) -> term()) | fun((map(), binary()) -> term()),
+    handler :: handler(),
     calls = [] :: [map()]
 }).
 
--spec start(fun((map()) -> term())) -> {ok, pid()}.
+-spec start(handler()) -> {ok, server()}.
 start(Handler) ->
     start(Handler, 0).
 
--spec start(fun((map()) -> term()), inet:port_number()) -> {ok, pid()}.
+-spec start(handler(), inet:port_number()) -> {ok, server()}.
 start(Handler, Port) ->
     {ok, ListenSocket} = gen_tcp:listen(Port, [
         binary,

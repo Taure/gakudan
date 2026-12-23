@@ -56,6 +56,62 @@ audit_lifecycle_test_() ->
         ?assertEqual([run_started, run_stopped], audit_types(Sink, RunId, 50))
     end}.
 
+message_while_running_is_logged_test_() ->
+    {setup, fun() -> application:ensure_all_started(gakudan) end, fun(_) -> ok end, fun() ->
+        {ok, Script} = gakudan_llm_stub_script:start_link([block]),
+        {ok, _Sup, RunId} = gakudan:start_run(#{
+            agents => [agent_a_mod],
+            router => {gakudan_router_round_robin, #{}},
+            llm => {gakudan_llm_stub, #{script_owner => Script}},
+            max_turns => 1
+        }),
+        ok = gakudan:send(RunId, ~"go"),
+        ok = wait_status(RunId, running, 100),
+        ok = gakudan:send(RunId, ~"more"),
+        {ok, running} = gakudan:status(RunId),
+        {ok, BB} = gakudan_run:blackboard(RunId),
+        User = [C || #{role := user, content := C} <- gakudan_blackboard:entries(BB)],
+        ok = gakudan:stop(RunId),
+        gen_server:stop(Script),
+        ?assertEqual([~"go", ~"more"], User)
+    end}.
+
+interrupt_await_resume_test_() ->
+    {setup, fun() -> application:ensure_all_started(gakudan) end, fun(_) -> ok end, fun() ->
+        {ok, Script} = gakudan_llm_stub_script:start_link([{text, ~"one"}, {text, ~"two"}]),
+        {ok, _Sup, RunId} = gakudan:start_run(#{
+            agents => [agent_a_mod],
+            router => {gakudan_router_round_robin, #{}},
+            llm => {gakudan_llm_stub, #{script_owner => Script}},
+            max_turns => 2
+        }),
+        ok = gakudan:interrupt(RunId, ~"hold"),
+        {ok, Held} = gakudan:await(RunId, 1000),
+        ok = gakudan:resume(RunId, ~"carry on"),
+        {ok, Done} = gakudan:await(RunId, 5000),
+        ok = gakudan:stop(RunId),
+        gen_server:stop(Script),
+        ?assertEqual([{system, ~"interrupted: hold"}], roles(Held)),
+        ?assertMatch(
+            [{system, ~"interrupted: hold"}, {user, ~"carry on"}, {{agent, agent_a}, _} | _],
+            roles(Done)
+        )
+    end}.
+
+roles(Entries) ->
+    [{Role, Content} || #{role := Role, content := Content} <- Entries].
+
+wait_status(_RunId, _Target, 0) ->
+    error(status_timeout);
+wait_status(RunId, Target, N) ->
+    case gakudan:status(RunId) of
+        {ok, Target} ->
+            ok;
+        _ ->
+            timer:sleep(20),
+            wait_status(RunId, Target, N - 1)
+    end.
+
 audit_types(Sink, RunId, N) ->
     Types = [maps:get(type, E) || E <- gakudan_audit_ets:events(Sink, RunId)],
     case lists:member(run_stopped, Types) orelse N =:= 0 of

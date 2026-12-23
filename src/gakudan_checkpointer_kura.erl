@@ -119,14 +119,23 @@ the key, then seal them with `seal_legacy/2`. See
 
 -spec init(map()) -> {ok, state()} | {error, term()}.
 init(#{repo := Repo, key := Ref} = Opts) when is_atom(Repo) ->
+    MaxBytes = maps:get(max_bytes, Opts, ?MAX_BYTES),
+    ClaimMaxBytes = maps:get(claim_max_bytes, Opts, ?CLAIM_MAX_BYTES),
+    ClaimMaxMs = maps:get(claim_max_ms, Opts, ?CLAIM_MAX_MS),
     Limits = [
-        {max_bytes, maps:get(max_bytes, Opts, ?MAX_BYTES)},
-        {claim_max_bytes, maps:get(claim_max_bytes, Opts, ?CLAIM_MAX_BYTES)},
-        {claim_max_ms, maps:get(claim_max_ms, Opts, ?CLAIM_MAX_MS)}
+        {max_bytes, MaxBytes},
+        {claim_max_bytes, ClaimMaxBytes},
+        {claim_max_ms, ClaimMaxMs}
     ],
     case {gakudan_key:resolve(Ref), [{K, V} || {K, V} <- Limits, not pos_int(V)]} of
         {{ok, _}, []} ->
-            {ok, maps:merge(#{repo => Repo, key => Ref}, maps:from_list(Limits))};
+            {ok, #{
+                repo => Repo,
+                key => Ref,
+                max_bytes => MaxBytes,
+                claim_max_bytes => ClaimMaxBytes,
+                claim_max_ms => ClaimMaxMs
+            }};
         {{ok, _}, [{K, V} | _]} ->
             {error, {bad_config, {bad_limit(K), V}}};
         {{error, Reason}, _} ->

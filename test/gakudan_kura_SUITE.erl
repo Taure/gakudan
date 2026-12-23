@@ -264,13 +264,14 @@ ckpt_tool_result_round_trip(_Config) ->
         agent_id => agent_a,
         turn => 1,
         tool_name => ~"echo",
-        result => #{ok => true},
+        output => #{ok => true},
         inserted_at => erlang:system_time(millisecond)
     },
     ok = gakudan_checkpointer:save_tool_result(H, Rec),
     {ok, Loaded} = gakudan_checkpointer:load_tool_result(H, RunId, ~"tool-1"),
     ?assertEqual(~"tool-1", maps:get(tool_step_id, Loaded)),
-    ?assertEqual(~"echo", maps:get(tool_name, Loaded)).
+    ?assertEqual(~"echo", maps:get(tool_name, Loaded)),
+    ?assertEqual(#{ok => true}, maps:get(output, Loaded)).
 
 ckpt_requires_key(_Config) ->
     ?assertEqual(
@@ -561,7 +562,8 @@ ckpt_seal_scoped_to_runs(_Config) ->
     ),
     [
         ?assertEqual(
-            {error, {bad_inventory, Bad}}, gakudan_checkpointer_kura:seal_legacy(State, Bad)
+            {error, {bad_inventory, Bad}},
+            gakudan_checkpointer_kura:seal_legacy(State, gakudan_test_typing:ill_typed(Bad))
         )
      || Bad <- [#{}, [~"S-2"], #{~"S-2" => 1}, #{"S-2" => ~"d"}]
     ].
@@ -998,7 +1000,9 @@ audit_seal_checks_inventory(_Config) ->
     ?assertMatch({tampered, [_, _]}, gakudan_audit_kura:verify(S, RunId)),
     ?assertMatch(
         {error, {bad_inventory, _}},
-        gakudan_audit_kura:seal_legacy(S, RunId, maps:remove(digest, Inventory))
+        gakudan_audit_kura:seal_legacy(
+            S, RunId, gakudan_test_typing:ill_typed(maps:remove(digest, Inventory))
+        )
     ),
     ?assertEqual({ok, 2}, gakudan_audit_kura:seal_legacy(S, RunId, Inventory)).
 
@@ -1036,7 +1040,9 @@ audit_seal_refuses_rewrite(_Config) ->
         ~"UPDATE gakudan_audit SET type = 'guardrail_allow', data = $1 WHERE id = $2",
         [Allow, Block]
     ),
-    {error, {inventory_mismatch, Found}} = gakudan_audit_kura:seal_legacy(S, RunId, Inventory),
+    {error, {inventory_mismatch, #{} = Found}} = gakudan_audit_kura:seal_legacy(
+        S, RunId, Inventory
+    ),
     ?assertEqual(maps:with([rows, last_id], Inventory), maps:with([rows, last_id], Found)),
     ?assertMatch({tampered, [_, _, _]}, gakudan_audit_kura:verify(S, RunId)).
 
@@ -1387,7 +1393,7 @@ await_lease(RunId, N) ->
 await_handover(_RunId, 0) ->
     ct:fail(never_handed_over);
 await_handover(RunId, N) ->
-    #{waiting := Waiting} = sys:get_state(gakudan_lease_server),
+    #{waiting := #{} = Waiting} = sys:get_state(gakudan_lease_server),
     case [Id || {#{run_id := Id}, _} <- maps:values(Waiting), Id =:= RunId] of
         [_] -> ok;
         [] -> retry(fun() -> await_handover(RunId, N - 1) end)
@@ -1511,6 +1517,7 @@ statem_restart_tampered_stops(_Config) ->
     ok = set_column(~"gakudan_runs", ~"mac", Forged, ~"run_id", RunId),
     SupRef = erlang:monitor(process, Sup),
     {run_statem, Statem, _, _} = lists:keyfind(run_statem, 1, supervisor:which_children(Sup)),
+    true = is_pid(Statem),
     exit(Statem, kill),
     receive
         {'DOWN', SupRef, process, _, _} -> ok

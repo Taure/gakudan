@@ -148,7 +148,7 @@ save_snapshot({Mod, State}, Snapshot0) ->
     #{run_id := RunId} = Snapshot,
     Bytes = erlang:external_size(Snapshot),
     StartMeta = #{run_id => RunId, kind => snapshot},
-    telemetry:span(
+    span(
         [gakudan, checkpoint, save],
         StartMeta,
         fun() ->
@@ -172,7 +172,7 @@ run still authenticates. See [ADR 0003](docs/adr/0003-checkpointer-behaviour.md)
 """.
 -spec redact_config(map()) -> map().
 redact_config(Config) when is_map(Config) ->
-    redact_nested(Config);
+    redact_opts(Config);
 redact_config(Config) ->
     Config.
 
@@ -214,7 +214,7 @@ redact_nested(V) ->
     {ok, run_snapshot()} | {error, not_found | term()}.
 load_snapshot({Mod, State}, RunId) ->
     StartMeta = #{run_id => RunId, kind => snapshot},
-    telemetry:span(
+    span(
         [gakudan, checkpoint, load],
         StartMeta,
         fun() ->
@@ -239,7 +239,7 @@ save_step({Mod, State}, Step) ->
     #{run_id := RunId} = Step,
     Bytes = erlang:external_size(Step),
     StartMeta = #{run_id => RunId, kind => step},
-    telemetry:span(
+    span(
         [gakudan, checkpoint, save],
         StartMeta,
         fun() ->
@@ -263,7 +263,7 @@ resumable(#{status := _}) -> ok.
     {ok, step_record()} | {error, not_found | term()}.
 load_step({Mod, State}, RunId, StepId) ->
     StartMeta = #{run_id => RunId, kind => step},
-    telemetry:span(
+    span(
         [gakudan, checkpoint, load],
         StartMeta,
         fun() ->
@@ -278,7 +278,7 @@ save_tool_result({Mod, State}, Record) ->
     #{run_id := RunId} = Record,
     Bytes = erlang:external_size(Record),
     StartMeta = #{run_id => RunId, kind => tool_result},
-    telemetry:span(
+    span(
         [gakudan, checkpoint, save],
         StartMeta,
         fun() ->
@@ -292,7 +292,7 @@ save_tool_result({Mod, State}, Record) ->
     {ok, tool_result_record()} | {error, not_found | term()}.
 load_tool_result({Mod, State}, RunId, ToolStepId) ->
     StartMeta = #{run_id => RunId, kind => tool_result},
-    telemetry:span(
+    span(
         [gakudan, checkpoint, load],
         StartMeta,
         fun() ->
@@ -348,3 +348,9 @@ stop_meta(StartMeta, {error, Reason}) -> StartMeta#{outcome => error, reason => 
 load_stop_meta(StartMeta, {ok, _}) -> StartMeta#{outcome => ok};
 load_stop_meta(StartMeta, {error, not_found}) -> StartMeta#{outcome => not_found};
 load_stop_meta(StartMeta, {error, Reason}) -> StartMeta#{outcome => error, reason => Reason}.
+
+%% telemetry:span/3 returns term(); the result is whatever the wrapped callback returned.
+-spec span(telemetry:event_prefix(), telemetry:event_metadata(), telemetry:span_function()) ->
+    dynamic().
+span(Prefix, StartMeta, Fun) ->
+    telemetry:span(Prefix, StartMeta, Fun).

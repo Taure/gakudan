@@ -240,7 +240,9 @@ seal_rewrite() ->
         ~"UPDATE gakudan_audit SET seq = NULL, row_hash = NULL WHERE run_id = $1", [RunId]
     ),
     #{command := update} = query(~"UPDATE gakudan_audit SET data = $1 WHERE id = $2", [Allow, Block]),
-    {error, {inventory_mismatch, Found}} = gakudan_audit_kura:seal_legacy(S, RunId, Inventory),
+    {error, {inventory_mismatch, #{} = Found}} = gakudan_audit_kura:seal_legacy(
+        S, RunId, Inventory
+    ),
     ?assertEqual(maps:remove(digest, Inventory), maps:remove(digest, Found)),
     ?assertNotEqual(maps:get(digest, Inventory), maps:get(digest, Found)),
     ?assertMatch({tampered, [_, _, _]}, gakudan_audit_kura:verify(S, RunId)),

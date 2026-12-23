@@ -1003,7 +1003,7 @@ http_error_body_is_bounded(_Config) ->
         {error, {http_error, 500, SBody}} = gakudan_llm_anthropic:stream_call(
             Req, StreamOpts, self()
         ),
-        ?assertEqual(1024, byte_size(SBody))
+        ?assertMatch(<<_:1024/binary>>, SBody)
     after
         mcp_stub_server:stop(Server)
     end,

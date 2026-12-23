@@ -211,7 +211,7 @@ handle_structured(Ctx, Content, Usage) ->
                     ok = gakudan_blackboard:put(
                         BB, {structured_output, AgentId}, Validated
                     ),
-                    Body = iolist_to_binary(json:encode(Validated)),
+                    Body = iolist_to_binary(json:encode(Value)),
                     {ok, _} = gakudan_blackboard:append(BB, {agent, AgentId}, Body),
                     {ok, Usage};
                 {error, Errors} ->

@@ -22,7 +22,7 @@ load_shedding_test() ->
     First =
         receive
             {first, F} -> F
-        after 2000 -> ?assert(false)
+        after 2000 -> error(no_first_report)
         end,
     %% Load was shed: fewer than 10 delivered, but at least one got through.
     ?assert(length(First) < 10),
@@ -34,7 +34,7 @@ load_shedding_test() ->
     Second =
         receive
             {second, Sec} -> Sec
-        after 2000 -> ?assert(false)
+        after 2000 -> error(no_second_report)
         end,
     [Resumed] = Second,
     ?assertEqual(10 - length(First), maps:get(dropped, Resumed)),

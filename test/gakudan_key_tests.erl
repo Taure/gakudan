@@ -28,17 +28,21 @@ refusals_test() ->
     ?assertEqual({error, {bad_key, {unavailable, error}}}, gakudan_key:resolve({?MODULE, crash})),
     ?assertEqual({error, {bad_key, bad_ref}}, gakudan_key:resolve({env, "A=B"})),
     ?assertEqual({error, {bad_key, bad_ref}}, gakudan_key:resolve({env, [foo]})),
-    ?assertEqual({error, {bad_key, bad_ref}}, gakudan_key:resolve({env, [$A | $B]})),
+    ?assertEqual(
+        {error, {bad_key, bad_ref}},
+        gakudan_key:resolve({env, gakudan_test_typing:improper($A, $B)})
+    ),
     ?assertEqual({error, {bad_key, bad_ref}}, gakudan_key:resolve({env, <<16#ff>>})),
     ?assertEqual({error, {bad_key, bad_ref}}, gakudan_key:resolve(undefined)).
 
 utf8_env_name_test() ->
     Var = ~"GAKUDAN_KEY_TESTS_NYCKEL_Ö",
-    os:putenv(unicode:characters_to_list(Var), binary_to_list(key())),
+    Name = [C || <<C/utf8>> <= Var],
+    os:putenv(Name, binary_to_list(key())),
     try
         ?assertEqual({ok, key()}, gakudan_key:resolve({env, Var}))
     after
-        os:unsetenv(unicode:characters_to_list(Var))
+        os:unsetenv(Name)
     end.
 
 mac_separates_domains_and_parts_test() ->
