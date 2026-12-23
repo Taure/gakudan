@@ -186,7 +186,9 @@ request_options() ->
 
 When `response_format` is set, the parsed object is validated (if a
 `validator` is given), written to the blackboard under the
-`structured_output` key, and appended to the transcript as JSON. Bring your
+`structured_output` key, and appended to the transcript as JSON. A
+validator may return a coerced value, such as a record: the blackboard key
+holds that value, while the transcript keeps the model's JSON. Bring your
 own `gakudan_validator` module to validate against anything; the JSON-schema
 default covers `type`/`required`/`properties`/`items`/`enum`. See
 [ADR 0016](docs/adr/0016-llm-request-options.md) and
