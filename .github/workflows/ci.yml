@@ -8,9 +8,6 @@ on:
       - '**.md'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
   # paths-ignore means a docs-only stretch produces no CI run at all, so a
   # dependency moving underneath a pin is invisible. This repo went ~2.5
   # months that way and its Postgres suite rotted unnoticed (#67).
@@ -20,7 +17,7 @@ on:
 
 jobs:
   ci:
-    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.11.0
+    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.13.1
     permissions:
       contents: write
       pull-requests: write
