@@ -43,6 +43,36 @@ token_error_body_is_truncated_test() ->
     assert_excerpt(Big, Body),
     stop([Server]).
 
+token_form_encodes_utf8_once_test() ->
+    Self = self(),
+    {ok, Server} = mcp_stub_server:start(fun(_, Raw) ->
+        Self ! {form, Raw},
+        {400, Raw}
+    end),
+    Auth =
+        {oauth2, #{
+            token_url => url(Server),
+            client_id => ~"klïent",
+            client_secret => ~"hemlig é",
+            scope => ~"läs"
+        }},
+    {error, {handshake_failed, {oauth_token_failed, {token_http_error, 400, Body}}}} =
+        start(#{base_url => url(Server), auth => Auth}),
+    Form =
+        receive
+            {form, F} -> F
+        after 1000 -> error(no_token_request)
+        end,
+    ?assertEqual(
+        ~"grant_type=client_credentials&client_id=kl%C3%AFent&client_secret=hemlig+%C3%A9&scope=l%C3%A4s",
+        Form
+    ),
+    ?assertEqual(
+        ~"grant_type=client_credentials&client_id=kl%C3%AFent&client_secret=[redacted]&scope=l%C3%A4s",
+        Body
+    ),
+    stop([Server]).
+
 start(Config) ->
     process_flag(trap_exit, true),
     Result = gakudan_mcp_client:start_link(Config),

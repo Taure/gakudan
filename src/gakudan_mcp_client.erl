@@ -440,15 +440,15 @@ fetch_token(#{client_secret := Ref} = Cfg, Timeout) ->
     end.
 
 fetch_token(#{token_url := Url, client_id := Id} = Cfg, Secret, Timeout) ->
-    SecretParam = {"client_secret", binary_to_list(Secret)},
+    SecretParam = {~"client_secret", Secret},
     Params =
         [
-            {"grant_type", "client_credentials"},
-            {"client_id", binary_to_list(Id)},
+            {~"grant_type", ~"client_credentials"},
+            {~"client_id", Id},
             SecretParam
         ] ++ scope_param(maps:get(scope, Cfg, undefined)),
     case uri_string:compose_query(Params) of
-        Form when is_list(Form) -> post_token(Url, Form, Secret, SecretParam, Timeout)
+        Form when is_binary(Form) -> post_token(Url, Form, Secret, SecretParam, Timeout)
     end.
 
 post_token(Url, Form, Secret, SecretParam, Timeout) ->
@@ -469,10 +469,8 @@ post_token(Url, Form, Secret, SecretParam, Timeout) ->
     end.
 
 form_value({Key, _} = Param) ->
-    Prefix = length(Key) + 1,
     case uri_string:compose_query([Param]) of
-        {error, _, _} -> <<>>;
-        Query -> after_prefix(unicode:characters_to_binary(Query), Prefix)
+        Query when is_binary(Query) -> after_prefix(Query, byte_size(Key) + 1)
     end.
 
 after_prefix(Bin, Prefix) when is_binary(Bin), byte_size(Bin) >= Prefix ->
@@ -481,7 +479,7 @@ after_prefix(_, _) ->
     <<>>.
 
 scope_param(undefined) -> [];
-scope_param(Scope) when is_binary(Scope) -> [{"scope", binary_to_list(Scope)}].
+scope_param(Scope) when is_binary(Scope) -> [{~"scope", Scope}].
 
 parse_token(Body) ->
     case decode_body(Body) of
