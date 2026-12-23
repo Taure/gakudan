@@ -70,6 +70,7 @@ init_per_suite(Config) ->
 
 end_per_suite(_Config) ->
     application:stop(gakudan),
+    application:unset_env(gakudan, default_checkpointer),
     ok.
 
 init_per_testcase(_Name, Config) ->
