@@ -40,6 +40,9 @@ jobs:
       enable-mutate: true
       mutate-diff: true
       mutate-min-score: 75
+      # Run-statem mutants crash the run, and the suites wrapped for eunit then
+      # wait out their await timeouts; 5 s per mutant reads that as a timeout.
+      mutate-args: '--timeout 20000'
       enable-elp-eqwalize: true
       elp-eqwalize-scope: 'all'
       enable-sbom: true
