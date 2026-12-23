@@ -32,8 +32,8 @@ Subscribers receive `{gakudan_blackboard, RunId, {entry_added, Entry}}` messages
 
 -record(state, {
     run_id :: gakudan:run_id(),
-    entries_tab :: ets:tid(),
-    kv_tab :: ets:tid(),
+    entries_tab :: ets:table(),
+    kv_tab :: ets:table(),
     seq = 0 :: non_neg_integer(),
     subscribers = #{} :: #{reference() => pid()}
 }).

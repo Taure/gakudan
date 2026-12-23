@@ -29,15 +29,18 @@ resume_run(Config, Snapshot) ->
 
 wait_ready_and_return(SupPid, Config) ->
     RunId = maps:get(run_id, Config),
-    {run_statem, StatemPid, _, _} = lists:keyfind(
-        run_statem, 1, supervisor:which_children(SupPid)
-    ),
-    ok = gakudan_run_statem:wait_ready(StatemPid),
-    {ok, SupPid, RunId}.
+    case lists:keyfind(run_statem, 1, supervisor:which_children(SupPid)) of
+        {run_statem, StatemPid, _, _} when is_pid(StatemPid) ->
+            ok = gakudan_run_statem:wait_ready(StatemPid),
+            {ok, SupPid, RunId}
+    end.
 
 -spec stop_run(pid()) -> ok | {error, not_found}.
 stop_run(SupPid) when is_pid(SupPid) ->
-    supervisor:terminate_child(?MODULE, SupPid).
+    case supervisor:terminate_child(?MODULE, SupPid) of
+        ok -> ok;
+        {error, not_found} = Err -> Err
+    end.
 
 init([]) ->
     SupFlags = #{strategy => simple_one_for_one, intensity => 10, period => 60},

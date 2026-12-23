@@ -447,7 +447,11 @@ fetch_token(#{token_url := Url, client_id := Id} = Cfg, Secret, Timeout) ->
             {"client_id", binary_to_list(Id)},
             SecretParam
         ] ++ scope_param(maps:get(scope, Cfg, undefined)),
-    Form = uri_string:compose_query(Params),
+    case uri_string:compose_query(Params) of
+        Form when is_list(Form) -> post_token(Url, Form, Secret, SecretParam, Timeout)
+    end.
+
+post_token(Url, Form, Secret, SecretParam, Timeout) ->
     Request =
         {
             binary_to_list(Url),
