@@ -86,7 +86,8 @@ status(Pid) ->
 stop(Pid) ->
     gen_statem:stop(Pid).
 
--spec await(pid(), timeout()) -> {ok, [gakudan_blackboard:entry()]} | {error, timeout}.
+-spec await(pid(), timeout()) ->
+    {ok, [gakudan_blackboard:entry()]} | {error, timeout | {stopped, term()}}.
 await(Pid, Timeout) ->
     gen_statem:call(Pid, {await, Timeout}, infinity).
 
@@ -340,18 +341,21 @@ handle_event(_Type, _Event, _State, _Data) ->
 
 terminate(Reason, State, Data) ->
     StopReason = stop_reason(Data, Reason),
-    case {StopReason, State} of
-        %% Lost-lease teardown: the new owner holds the run; writing here would
-        %% be refused anyway. Do not touch the store.
-        {lease_lost, _} -> ok;
-        {{snapshot_refused, _}, _} -> ok;
-        {_, awaiting_human} -> ok;
-        _ -> save_snapshot(snapshot_status(StopReason), Data)
-    end,
-    emit_run_stop(Data, StopReason),
-    emit_audit_best_effort(Data, run_stopped, #{reason => StopReason}),
-    gakudan_registry:unregister(Data#data.run_id),
-    ok.
+    try
+        case {StopReason, State} of
+            %% Lost-lease teardown: the new owner holds the run; writing here would
+            %% be refused anyway. Do not touch the store.
+            {lease_lost, _} -> ok;
+            {{snapshot_refused, _}, _} -> ok;
+            {_, awaiting_human} -> ok;
+            _ -> save_snapshot(snapshot_status(StopReason), Data)
+        end,
+        emit_run_stop(Data, StopReason),
+        emit_audit_best_effort(Data, run_stopped, #{reason => StopReason}),
+        gakudan_registry:unregister(Data#data.run_id)
+    after
+        stop_awaiters(Data#data.awaiters, StopReason)
+    end.
 
 credential_error({_Class, {llm_error, Reason}}) -> gakudan_llm:error_class(Reason) =:= credential;
 credential_error(_Other) -> false.
@@ -612,6 +616,12 @@ notify_awaiters(Awaiters, BB) ->
             _ = erlang:cancel_timer(TRef),
             gen_statem:reply(From, {ok, Entries})
         end,
+        Awaiters
+    ).
+
+stop_awaiters(Awaiters, StopReason) ->
+    lists:foreach(
+        fun({From, _TRef}) -> gen_statem:reply(From, {error, {stopped, StopReason}}) end,
         Awaiters
     ).
 
