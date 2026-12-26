@@ -158,7 +158,7 @@ under this node's renews, as in #98. A fence kept in the registry, which
 A new supervised singleton, `gakudan_lease_server`, started under
 `gakudan_sup` only when leasing is configured. On a timer it (a) claims newly
 available active runs and resumes each through the existing
-`gakudan_runs_sup:resume_run/2` path, and (b) renews leases for the runs live
+`gakudan_runs_sup:resume_run(Config, Snapshot)` path, and (b) renews leases for the runs live
 on this node, fencing any it has lost. `gakudan_runs_resumer`'s boot-time
 resume becomes the first claim cycle; with leasing off it behaves exactly as
 today.

@@ -18,7 +18,7 @@ carried through `format_status/1` redaction - and then discarded unread at
 ```
 
 So the public type promised per-run agent configuration that the runtime did not
-deliver. `gakudan_agent:tools/0` is arity-0, which means an agent module's tool
+deliver. `c:gakudan_agent:tools/0` is arity-0, which means an agent module's tool
 list is fixed at compile time. Two runs of the same agent module cannot be given
 different tool scopes.
 
@@ -42,7 +42,7 @@ into `gakudan_runs.data` - the #66 defect re-created under every future key.
 
 ## Decision
 
-**Add an optional `gakudan_agent:tools/1`** receiving the agent's opts from the
+**Add an optional `c:gakudan_agent:tools/1`** receiving the agent's opts from the
 run config, resolved at runtime by `gakudan_agent:tools/2`. Both `tools/0` and
 `tools/1` are optional; `tools/1` wins when exported, `tools/0` is used
 otherwise, and an agent that declares neither has no tools.
@@ -53,7 +53,8 @@ runtime. The precedent and the mechanism are the same.
 
 **Thread the agent opts** from `gakudan_run_statem` into `gakudan_turn` through
 the existing per-turn context map, which already carries `audit`, `actor` and
-`context`. No arity change to `gakudan_turn:run/11`.
+`context`. No arity change to the 11-argument
+`gakudan_turn:run(...)`.
 
 **Make `redact_config/1` total.** `redact_nested/1` is already total over maps,
 tuples and lists and strips the credential keys at every level, so

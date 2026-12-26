@@ -120,8 +120,8 @@ turn re-run.
 
 ### Tool calls are not idempotent by the library
 
-We do not cache tool call outputs. A tool that runs `kura_repo:insert/2`
-will run it again if the turn re-executes after a crash. Tool authors
+We do not cache tool call outputs. A tool that inserts a row through its kura repo
+will insert it again if the turn re-executes after a crash. Tool authors
 who care must implement idempotency themselves (deterministic IDs,
 upserts, idempotency keys). The library documents this and the
 `gakudan_tool` behaviour gains a `is_idempotent/0` optional callback so

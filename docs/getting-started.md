@@ -179,9 +179,9 @@ coder) in the same run.
 
 - [`architecture.md`](architecture.md) - the supervision tree, the
   blackboard, and how a turn actually executes.
-- [`examples/debate`](../examples/debate) - three agents, a custom router,
+- [`examples/debate`](https://github.com/Taure/gakudan/tree/main/examples/debate) - three agents, a custom router,
   and an eval suite. The 60-second tour example.
-- [`examples/planner_coder`](../examples/planner_coder) - the two-agent
+- [`examples/planner_coder`](https://github.com/Taure/gakudan/tree/main/examples/planner_coder) - the two-agent
   handoff with a tool, real-world shape.
 - The `gakudan_eval` module - drives a run with a scripted LLM and asserts
   against the transcript. Drop-in for CT or eunit, zero API cost.

@@ -222,8 +222,8 @@ existing data forward.
   package, `kura_postgres` or `kura_sqlite`). Gakudan stays small
   (`telemetry` + `kura` core); host apps opt into a driver.
 - `term_to_binary` snapshot blobs are not human-readable in `psql` /
-  `sqlite3`. Inspection requires a small `gakudan_checkpointer:inspect/2`
-  helper or piping through `erl -eval`. We accept this in v0.2;
+  `sqlite3`. Inspection requires a small inspect helper in
+  `gakudan_checkpointer` or piping through `erl -eval`. We accept this in v0.2;
   human-readable snapshots are a v0.3 nice-to-have.
 - Re-running the last incomplete turn on resume can re-execute tool
   side effects. The mitigation is the step-id idempotency rule in
