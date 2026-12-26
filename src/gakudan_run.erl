@@ -20,7 +20,7 @@ stop(RunId) ->
     with_run(RunId, fun(#{run_sup := Sup}) -> gakudan_runs_sup:stop_run(Sup) end).
 
 -spec await(gakudan:run_id(), timeout()) ->
-    {ok, [gakudan_blackboard:entry()]} | {error, timeout | not_found}.
+    {ok, [gakudan_blackboard:entry()]} | {error, timeout | not_found | {stopped, term()}}.
 await(RunId, Timeout) ->
     with_run(RunId, fun(#{run_statem := Pid}) -> gakudan_run_statem:await(Pid, Timeout) end).
 
@@ -48,8 +48,28 @@ subscribe_stream(RunId) ->
 unsubscribe_stream(RunId, Ref) ->
     with_run(RunId, fun(#{stream := Pid}) -> gakudan_stream:unsubscribe(Pid, Ref) end).
 
+%% The registry drops a run only once it sees the run's supervisor go down, so
+%% a lookup can hand back a process that is already dead or dies mid-call.
 with_run(RunId, Fun) ->
     case gakudan_registry:lookup(RunId) of
-        {ok, Entry} -> Fun(Entry);
+        {ok, Entry} -> call_run(Entry, Fun);
         {error, not_found} = E -> E
     end.
+
+call_run(Entry, Fun) ->
+    try
+        Fun(Entry)
+    catch
+        exit:{Reason, {Mod, call, _}} = Exit:Stack when Mod =:= gen_statem; Mod =:= gen_server ->
+            case gone(Reason) of
+                true -> {error, not_found};
+                false -> erlang:raise(exit, Exit, Stack)
+            end
+    end.
+
+gone(noproc) -> true;
+gone(normal) -> true;
+gone(shutdown) -> true;
+gone({shutdown, _}) -> true;
+gone(killed) -> true;
+gone(_) -> false.

@@ -12,3 +12,11 @@ cancel_test_() ->
 
 budget_test_() ->
     ct_eunit:cases(gakudan_budget_SUITE, [max_llm_calls_stops_run]).
+
+dead_run_test_() ->
+    ct_eunit:cases(gakudan_dead_run_SUITE, [
+        await_on_rejected_credentials,
+        await_on_stop,
+        await_on_failed_snapshot,
+        stop_saves_snapshot
+    ]).

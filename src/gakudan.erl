@@ -220,9 +220,17 @@ structured_outputs(RunId) ->
 stop(RunId) ->
     gakudan_run:stop(RunId).
 
--doc "Block until the run is idle/completed or `Timeout` elapses.".
+-doc """
+Block until the run is idle/completed or `Timeout` elapses.
+
+Returns `{error, {stopped, Reason}}` when the run's process ends while
+awaited: missing or rejected credentials, an exceeded budget, a lost lease,
+`stop/1` from another process, or a crash. Returns `{error, not_found}` when
+no live process holds the run. After a crash the run's supervisor restarts it
+under the same id, so either result can mean "restarting"; check `status/1`.
+""".
 -spec await(run_id(), timeout()) ->
-    {ok, [gakudan_blackboard:entry()]} | {error, timeout | not_found}.
+    {ok, [gakudan_blackboard:entry()]} | {error, timeout | not_found | {stopped, term()}}.
 await(RunId, Timeout) ->
     gakudan_run:await(RunId, Timeout).
 

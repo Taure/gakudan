@@ -86,7 +86,8 @@ status(Pid) ->
 stop(Pid) ->
     gen_statem:stop(Pid).
 
--spec await(pid(), timeout()) -> {ok, [gakudan_blackboard:entry()]} | {error, timeout}.
+-spec await(pid(), timeout()) ->
+    {ok, [gakudan_blackboard:entry()]} | {error, timeout | {stopped, term()}}.
 await(Pid, Timeout) ->
     gen_statem:call(Pid, {await, Timeout}, infinity).
 
@@ -340,6 +341,13 @@ handle_event(_Type, _Event, _State, _Data) ->
 
 terminate(Reason, State, Data) ->
     StopReason = stop_reason(Data, Reason),
+    try
+        teardown(StopReason, State, Data)
+    after
+        stop_awaiters(Data#data.awaiters, StopReason)
+    end.
+
+teardown(StopReason, State, Data) ->
     case {StopReason, State} of
         %% Lost-lease teardown: the new owner holds the run; writing here would
         %% be refused anyway. Do not touch the store.
@@ -612,6 +620,12 @@ notify_awaiters(Awaiters, BB) ->
             _ = erlang:cancel_timer(TRef),
             gen_statem:reply(From, {ok, Entries})
         end,
+        Awaiters
+    ).
+
+stop_awaiters(Awaiters, StopReason) ->
+    lists:foreach(
+        fun({From, _TRef}) -> gen_statem:reply(From, {error, {stopped, StopReason}}) end,
         Awaiters
     ).
 
