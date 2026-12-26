@@ -1,8 +1,8 @@
 # gakudan
 
 [![CI](https://github.com/Taure/gakudan/actions/workflows/ci.yml/badge.svg)](https://github.com/Taure/gakudan/actions/workflows/ci.yml)
-[![License](https://img.shields.io/github/license/Taure/gakudan)](LICENSE)
-[![Erlang](https://img.shields.io/badge/erlang-29%2B-blue)](.tool-versions)
+[![License](https://img.shields.io/github/license/Taure/gakudan)](https://github.com/Taure/gakudan/blob/main/LICENSE)
+[![Erlang](https://img.shields.io/badge/erlang-29%2B-blue)](https://github.com/Taure/gakudan/blob/main/.tool-versions)
 
 Multi-agent collaboration primitives for the BEAM.
 
@@ -104,7 +104,7 @@ next(#{queue := []} = State, _Transcript) ->
 ```
 
 `next/2` returns `{next, AgentId, NewState}` to schedule another turn, or
-`{done, NewState}` to end the run. See [`debate_router`](examples/debate/src/debate_router.erl)
+`{done, NewState}` to end the run. See [`debate_router`](https://github.com/Taure/gakudan/blob/main/examples/debate/src/debate_router.erl)
 for a fuller example (N rounds of debaters + a forced synthesiser turn).
 
 ## Running against a real model
@@ -265,8 +265,8 @@ under a fresh id. See [ADR 0021](docs/adr/0021-fork-from-checkpoint.md).
 
 | Example | What it shows |
 | --- | --- |
-| [`planner_coder`](examples/planner_coder) | Two-agent handoff with a tool. Planner breaks the task into steps and hands off to a coder via `@coder`; the coder uses a `write_snippet` tool. |
-| [`debate`](examples/debate) | Three agents and a custom router. The 60-second tour above. |
+| [`planner_coder`](https://github.com/Taure/gakudan/tree/main/examples/planner_coder) | Two-agent handoff with a tool. Planner breaks the task into steps and hands off to a coder via `@coder`; the coder uses a `write_snippet` tool. |
+| [`debate`](https://github.com/Taure/gakudan/tree/main/examples/debate) | Three agents and a custom router. The 60-second tour above. |
 
 Both ship a `run_stub/0` for offline use and a `run/0,1` against the real
 Anthropic API. `debate` also has `eval_stub/0` that drives `gakudan_eval`
@@ -500,7 +500,7 @@ receive
 end.
 ```
 
-Backends that do not implement `gakudan_llm:stream_call/3` fall back to
+Backends that do not implement `c:gakudan_llm:stream_call/3` fall back to
 `complete/2` wrapped in a single `text_delta` event, so the API is
 uniform whether the underlying provider streams or not. Full event
 catalogue in [ADR 0005](docs/adr/0005-streaming.md).

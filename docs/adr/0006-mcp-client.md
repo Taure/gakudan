@@ -90,7 +90,7 @@ state:
 -optional_callbacks([spec/1, run/2]).
 ```
 
-`gakudan_agent:tools/0` is widened to return
+`c:gakudan_agent:tools/0` is widened to return
 `[module() | {module(), Opts :: map()}]`. Existing agents that return
 plain modules keep working byte-for-byte.
 

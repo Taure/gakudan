@@ -9,7 +9,7 @@ Accepted (v0.3).
 ## Context
 
 `gakudan` v0.1 / v0.2 do all LLM I/O via the synchronous
-`gakudan_llm:complete/2` callback. The entire response (text + tool
+`c:gakudan_llm:complete/2` callback. The entire response (text + tool
 calls + usage) is returned in one map. That is fine for batch-shaped
 agent workloads, but blocks two real use cases:
 
@@ -84,7 +84,7 @@ internally can return their version directly.
 
 ### Library-level fallback for non-streaming backends
 
-`gakudan_llm:stream/3` (a public helper in the `gakudan_llm` module)
+`gakudan_llm:stream/4` (a public helper in the `gakudan_llm` module)
 dispatches to `Backend:stream_call/3` if exported, otherwise falls back
 to:
 
@@ -98,7 +98,7 @@ synthesize_stream(Backend, Request, Opts, Subscriber) ->
 ```
 
 This keeps the API surface uniform: a turn worker always uses
-`gakudan_llm:stream/3`. Backends opt into real streaming when they
+`gakudan_llm:stream/4`. Backends opt into real streaming when they
 implement the callback; otherwise the library produces a single coarse
 delta. UI consumers see no transport difference.
 
