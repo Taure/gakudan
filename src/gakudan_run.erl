@@ -72,5 +72,4 @@ gone(normal) -> true;
 gone(shutdown) -> true;
 gone({shutdown, _}) -> true;
 gone(killed) -> true;
-gone(noconnection) -> true;
 gone(_) -> false.

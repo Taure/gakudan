@@ -8,7 +8,9 @@
     await_on_stop/1,
     calls_to_dead_run/1,
     crash_in_call_raises/1,
-    await_on_failed_snapshot/1
+    await_on_failed_snapshot/1,
+    run_dies_mid_call/1,
+    stop_saves_snapshot/1
 ]).
 
 all() ->
@@ -17,7 +19,9 @@ all() ->
         await_on_stop,
         calls_to_dead_run,
         crash_in_call_raises,
-        await_on_failed_snapshot
+        await_on_failed_snapshot,
+        run_dies_mid_call,
+        stop_saves_snapshot
     ].
 
 init_per_suite(Config) ->
@@ -125,6 +129,60 @@ await_on_failed_snapshot(_Config) ->
     end,
     _ = gakudan:stop(RunId),
     gen_server:stop(Script).
+
+%% A process of the run that dies while a call waits on it, with any reason
+%% a supervisor or a clean stop gives, reads as a run that is gone.
+run_dies_mid_call(_Config) ->
+    lists:foreach(
+        fun(Reason) ->
+            ?assertEqual({Reason, {error, not_found}}, {Reason, dies_mid_call(Reason)})
+        end,
+        [normal, shutdown, {shutdown, gone}, killed]
+    ).
+
+dies_mid_call(Reason) ->
+    {ok, _Sup, RunId} = gakudan:start_run(#{
+        agents => [agent_a_mod],
+        router => {gakudan_router_round_robin, #{}},
+        llm => {gakudan_llm_stub, #{}},
+        max_turns => 1
+    }),
+    {ok, #{stream := Stream}} = gakudan_registry:lookup(RunId),
+    ok = sys:suspend(Stream),
+    Self = self(),
+    Caller = spawn_link(fun() -> Self ! {called, gakudan:subscribe_stream(RunId)} end),
+    ok = blocked(Caller, 40),
+    case Reason of
+        killed -> exit(Stream, kill);
+        _ -> ok = sys:terminate(Stream, Reason)
+    end,
+    receive
+        {called, Result} ->
+            _ = gakudan:stop(RunId),
+            Result
+    after 2_000 -> ct:fail({caller_never_answered, Reason})
+    end.
+
+stop_saves_snapshot(_Config) ->
+    Backend = gakudan_checkpointer_ets:new(),
+    {ok, Sup, RunId} = gakudan:start_run(#{
+        agents => [agent_a_mod],
+        router => {gakudan_router_round_robin, #{}},
+        llm => {gakudan_llm_stub, #{}},
+        checkpointer => {gakudan_checkpointer_ets, Backend},
+        max_turns => 1
+    }),
+    ok = gakudan:send(RunId, ~"go"),
+    {ok, _} = gakudan:await(RunId, 5_000),
+    Ref = monitor(process, Sup),
+    ok = gakudan:stop(RunId),
+    receive
+        {'DOWN', Ref, process, Sup, _} -> ok
+    after 2_000 -> ct:fail(run_survived)
+    end,
+    ?assertMatch(
+        {ok, #{status := completed}}, gakudan_checkpointer_ets:load_snapshot(Backend, RunId)
+    ).
 
 blocked(_Pid, 0) ->
     {error, not_blocked};

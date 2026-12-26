@@ -342,20 +342,24 @@ handle_event(_Type, _Event, _State, _Data) ->
 terminate(Reason, State, Data) ->
     StopReason = stop_reason(Data, Reason),
     try
-        case {StopReason, State} of
-            %% Lost-lease teardown: the new owner holds the run; writing here would
-            %% be refused anyway. Do not touch the store.
-            {lease_lost, _} -> ok;
-            {{snapshot_refused, _}, _} -> ok;
-            {_, awaiting_human} -> ok;
-            _ -> save_snapshot(snapshot_status(StopReason), Data)
-        end,
-        emit_run_stop(Data, StopReason),
-        emit_audit_best_effort(Data, run_stopped, #{reason => StopReason}),
-        gakudan_registry:unregister(Data#data.run_id)
+        teardown(StopReason, State, Data)
     after
         stop_awaiters(Data#data.awaiters, StopReason)
     end.
+
+teardown(StopReason, State, Data) ->
+    case {StopReason, State} of
+        %% Lost-lease teardown: the new owner holds the run; writing here would
+        %% be refused anyway. Do not touch the store.
+        {lease_lost, _} -> ok;
+        {{snapshot_refused, _}, _} -> ok;
+        {_, awaiting_human} -> ok;
+        _ -> save_snapshot(snapshot_status(StopReason), Data)
+    end,
+    emit_run_stop(Data, StopReason),
+    emit_audit_best_effort(Data, run_stopped, #{reason => StopReason}),
+    gakudan_registry:unregister(Data#data.run_id),
+    ok.
 
 credential_error({_Class, {llm_error, Reason}}) -> gakudan_llm:error_class(Reason) =:= credential;
 credential_error(_Other) -> false.
