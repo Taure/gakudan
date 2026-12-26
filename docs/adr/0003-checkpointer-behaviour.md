@@ -43,7 +43,7 @@ default impl is one consequence of the contract, not the contract itself.
 A new behaviour module declares the persistence seam:
 
 ```erlang
--module(gakudan_checkpointer).
+%% gakudan_checkpointer
 
 -type run_snapshot() :: #{
     run_id        := gakudan:run_id(),
